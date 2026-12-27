@@ -1,0 +1,1534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jean Pierre <jean.pfs2@gmail.com>
+Date: Sat, 26 Dec 2026 02:18:52 -0300
+Subject: [PATCH] graphics: copy a screen's writes into an unnamed shape once a
+ buffer
+
+A texture that lies over a surface cache's buffer (a two-plane
+RGB10A8_2P_XR10 screen) is written many times a frame. Each write was
+copied at once into every referenced shape, although no op read some of
+them: the display alone reads a BGR10_XR view of the same screen.
+
+Where no op of the command buffer names a view of a large clean shape,
+copy the buffer into it once, at the walk's end or before a signal of an
+event. Ids are looked for at every four bytes of the whole op stream, so
+useResource: and any op of a kind unknown here still count.
+
+To keep indirect readers coherent across encoders:
+- Add RGFX_SURFACE_USE_RESIDENT (1 << 2) on RgfxOpSurfaceUse.flags, set
+  by the guest bundle in rgfxNoteResidentSurfaces for any IOSurface held
+  by a command buffer's or queue's residency set; find_skippable excludes
+  every shape of any block carrying this flag.
+- Exclude all shapes from deferral in any command buffer that executes an
+  indirect command buffer (RENDER/COMPUTE EXECUTE_COMMANDS_*).
+
+The copy stays in the command buffer of the writes. Owing it to a later
+use shows a stale frame: a present that comes before the walk finds
+nothing owed and waits for the writers alone.
+
+Upstream-Status: Submitted https://github.com/steelbrain/reims-vgpu/pull/389
+Signed-off-by: Jean Pierre <jean.pfs2@gmail.com>
+---
+ .../include/reims_graphics_wire.h             |  16 +-
+ crates/reims-vgpu-graphics/src/ops.rs         |  14 +-
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 135 ++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  18 +
+ .../src/graphics/decode/surface_cache.rs      | 152 +++++-
+ .../graphics/decode/surface_cache/shapes.rs   |  45 ++
+ .../src/graphics/decode/surface_shapes.rs     | 495 +++++++++++++++++-
+ guest/bundle/src/RgfxCommandObjects.mm        |   2 +-
+ guest/bundle/src/RgfxEncoder.hpp              |  13 +
+ guest/bundle/src/RgfxIOSurface.h              |   6 +
+ guest/bundle/src/RgfxIOSurface.mm             |  25 +-
+ guest/bundle/tests/shell_tests.mm             |  22 +-
+ 12 files changed, 896 insertions(+), 47 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index c6bb3138eabe9dbe24c62dacdc851d819ba3d850..de0541808da61a416ea86464a9e64c19d1bbdd49 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -273,6 +273,17 @@
+ // [`RGFX_FEATURE_SURFACE_REFILL`](crate::wire::RGFX_FEATURE_SURFACE_REFILL).
+ #define RGFX_SURFACE_USE_REFILL (1 << 1)
+ 
++// [`RgfxOpSurfaceUse::flags`]: a residency set the command buffer or its queue holds names a
++// texture over this surface, so a shader may read a shape of it indirectly without naming the
++// texture's object id in the op stream.
++#define RGFX_SURFACE_USE_RESIDENT (1 << 2)
++
++// [`RgfxOpSurfaceUse::flags`]: the guest bundle reports residency-set membership via
++// [`RGFX_SURFACE_USE_RESIDENT`] for this command buffer, so the host may safely defer refills of
++// unnamed shapes on this surface when `RGFX_SURFACE_USE_RESIDENT` is absent. Older bundles that
++// omit this bit keep immediate refills.
++#define RGFX_SURFACE_USE_RESIDENT_REPORTED (1 << 3)
++
+ // Where a `COMMAND_BUFFER` message whose op stream starts with an [`RGFX_OP_GUEST_TIMES`] holds
+ // its [`RgfxOpGuestTimes::posted_ns`]: the op's body's third field.
+ #define RGFX_GUEST_TIMES_POSTED_OFFSET 64
+@@ -6877,8 +6888,9 @@ typedef struct {
+   uint64_t block_offset;
+   // The kext's count of the surface's read-write CPU locks when the buffer was committed.
+   uint64_t cpu_gen;
+-  // `RGFX_SURFACE_USE_*`: [`RGFX_SURFACE_USE_WRITES`], [`RGFX_SURFACE_USE_REFILL`]. The host
+-  // ignores any other bit.
++  // `RGFX_SURFACE_USE_*`: [`RGFX_SURFACE_USE_WRITES`], [`RGFX_SURFACE_USE_REFILL`],
++  // [`RGFX_SURFACE_USE_RESIDENT`], [`RGFX_SURFACE_USE_RESIDENT_REPORTED`]. The host ignores any
++  // other bit.
+   uint32_t flags;
+   // Zero.
+   uint32_t reserved_14;
+diff --git a/crates/reims-vgpu-graphics/src/ops.rs b/crates/reims-vgpu-graphics/src/ops.rs
+index 21288b87f1036b1547303724e95d67639002fba9..98ae36d4960b97aaac0ac7cfab9bf7c0b4963cad 100644
+--- a/crates/reims-vgpu-graphics/src/ops.rs
++++ b/crates/reims-vgpu-graphics/src/ops.rs
+@@ -192,6 +192,15 @@ pub const RGFX_SURFACE_USE_WRITES: u32 = 1 << 0;
+ /// copied into the pages: a fill would lose that buffer's writes. Set only by a guest that took
+ /// [`RGFX_FEATURE_SURFACE_REFILL`](crate::wire::RGFX_FEATURE_SURFACE_REFILL).
+ pub const RGFX_SURFACE_USE_REFILL: u32 = 1 << 1;
++/// [`RgfxOpSurfaceUse::flags`]: a residency set the command buffer or its queue holds names a
++/// texture over this surface, so a shader may read a shape of it indirectly without naming the
++/// texture's object id in the op stream.
++pub const RGFX_SURFACE_USE_RESIDENT: u32 = 1 << 2;
++/// [`RgfxOpSurfaceUse::flags`]: the guest bundle reports residency-set membership via
++/// [`RGFX_SURFACE_USE_RESIDENT`] for this command buffer, so the host may safely defer refills of
++/// unnamed shapes on this surface when `RGFX_SURFACE_USE_RESIDENT` is absent. Older bundles that
++/// omit this bit keep immediate refills.
++pub const RGFX_SURFACE_USE_RESIDENT_REPORTED: u32 = 1 << 3;
+ 
+ /// The body of [`RGFX_OP_PIECES_BEFORE`].
+ #[repr(C)]
+@@ -213,8 +222,9 @@ pub struct RgfxOpSurfaceUse {
+     pub block_offset: u64,
+     /// The kext's count of the surface's read-write CPU locks when the buffer was committed.
+     pub cpu_gen: u64,
+-    /// `RGFX_SURFACE_USE_*`: [`RGFX_SURFACE_USE_WRITES`], [`RGFX_SURFACE_USE_REFILL`]. The host
+-    /// ignores any other bit.
++    /// `RGFX_SURFACE_USE_*`: [`RGFX_SURFACE_USE_WRITES`], [`RGFX_SURFACE_USE_REFILL`],
++    /// [`RGFX_SURFACE_USE_RESIDENT`], [`RGFX_SURFACE_USE_RESIDENT_REPORTED`]. The host ignores any
++    /// other bit.
+     pub flags: u32,
+     /// Zero.
+     pub reserved_14: u32,
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 06148e0758101d6dd4c15f05c8d196c127e1eae0..1a07379d74c5537cd77188de948c6b00f9f0b8df 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -189,6 +189,9 @@ use reims_vgpu_graphics::ops::render::{
+     RgfxOpSetBufferOffset, RgfxOpSetPipelineState, RgfxOpSetTexture, RgfxOpViewport,
+     RgfxSamplerBinding,
+ };
++use reims_vgpu_graphics::ops::compute::{
++    RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER, RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT,
++};
+ use reims_vgpu_graphics::ops::{
+     RGFX_COMMAND_BUFFER_OPS_OFFSET, RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE, RGFX_OP_BODY_OFFSET,
+     RGFX_OP_COMMIT_ORDER, RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_BEGIN_COMPUTE,
+@@ -200,7 +203,8 @@ use reims_vgpu_graphics::ops::{
+     RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT, RGFX_PASS_FLAG_OPENGL_DEPTH_MAPPED,
+     RGFX_PASS_FLAG_OPENGL_MODE, RGFX_PASS_FLAG_RATE_MAP, RGFX_PASS_FLAG_RT_ARRAY_LENGTH,
+     RGFX_PASS_FLAG_RT_SIZE, RGFX_PASS_FLAG_SAMPLE_POSITIONS, RGFX_PASS_FLAG_VISIBILITY_RESULT,
+-    RGFX_PASS_MAX_SAMPLE_POSITIONS, RGFX_RENDER_PASS_COLOR_OFFSET, RgfxCommandBuffer,
++    RGFX_PASS_MAX_SAMPLE_POSITIONS, RGFX_RENDER_PASS_COLOR_OFFSET, RGFX_SURFACE_USE_RESIDENT,
++    RGFX_SURFACE_USE_RESIDENT_REPORTED, RgfxCommandBuffer,
+     RgfxComputePassDesc, RgfxOpEvent, RgfxOpHeader, RgfxOpQueueBarrier, RgfxOpSurfaceUse,
+     RgfxOpVideoPass, RgfxRenderPassColorAttachment, RgfxRenderPassDesc, RgfxRenderPassRateMap,
+     RgfxRenderPassSamplePositions, RgfxRenderPassVisibility, RgfxSurfaceOrderWait,
+@@ -2948,19 +2952,32 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let walked = match dealt {
+             Some(dealt) => self.walk_dealt(
+                 ops,
++                uses.as_ref(),
+                 &dealt,
+                 (queue_obj_id, seqno),
+                 &mut cb,
+                 &mut events,
+                 &mut split,
+-            )?,
++            ),
+             None => match recorded {
+-                Some(recorded) => {
+-                    self.walk_after(recorded, ops, &mut cb, &mut events, &mut split)?
+-                }
+-                None => self.walk_ops(ops, &mut cb, &mut events, &mut split)?,
++                Some(recorded) => self.walk_after(
++                    recorded,
++                    ops,
++                    uses.as_ref(),
++                    &mut cb,
++                    &mut events,
++                    &mut split,
++                ),
++                None => self.walk_ops(ops, uses.as_ref(), &mut cb, &mut events, &mut split),
+             },
+         };
++        if matches!(walked, Ok(Ok(()))) {
++            self.fill_behind(&cb);
++        } else {
++            // Parts of it may be committed: what they wrote is owed.
++            (self.surface_caches).owe_fills(&std::mem::take(&mut *self.shapes_behind.borrow_mut()));
++        }
++        let walked = walked?;
+         // Its decodes that land by the host's own work, kept from now, before its commit raises
+         // its queue's mark, for the buffers of other queues that come after it
+         // ([`super::surface_order`], "A buffer named after a decode whose planes are not yet said
+@@ -3126,7 +3143,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+             // blocks whose caches' buffers it named objects over told first.
+             Some(mut uses) => {
+                 uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
+-                uses.saw_shapes_in_buffer(self.shapes_in_buffer.borrow_mut().drain(..));
++                let resident = self.resident_blocks.borrow();
++                let has_icb = self.has_icb.get();
++                uses.saw_shapes_in_buffer(
++                    (self.shapes_in_buffer.borrow_mut().drain(..))
++                        .filter(|(block, _)| !has_icb && !resident.contains(block)),
++                );
++                drop(resident);
+                 uses.saw_named(self.shapes_named.borrow_mut().drain(..));
+                 uses.saw_over_cache(self.over_caches.borrow_mut().drain(..));
+                 self.surface_caches
+@@ -3866,6 +3889,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         {
+             return Ok(());
+         }
++        self.fill_behind(cb);
+         let cut = self.cut_part(cb, s, walk, |cb| cb.split())?;
+         if let Some(parts) = cut {
+             if s.paced && self.paces_here() {
+@@ -4102,11 +4126,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+     fn walk_ops(
+         &self,
+         ops: &[u8],
++        uses: Option<&super::surface_cache::Uses<P>>,
+         cb: &mut P::CommandBuffer,
+         events: &mut EventOps,
+         split: &mut Option<Splitting>,
+     ) -> RaiseResult<Result<(), DecodeError>> {
+-        self.walk_begins(ops);
++        self.walk_begins(ops, uses);
+         self.walk_range(ops, None, cb, events, split)
+     }
+ 
+@@ -4116,11 +4141,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+         &self,
+         mut recorded: Recording<P>,
+         ops: &[u8],
++        uses: Option<&super::surface_cache::Uses<P>>,
+         cb: &mut P::CommandBuffer,
+         events: &mut EventOps,
+         split: &mut Option<Splitting>,
+     ) -> RaiseResult<Result<(), DecodeError>> {
+-        self.walk_begins(ops);
++        self.walk_begins(ops, uses);
+         self.take_over(&recorded.decoder);
+         self.walk_range(ops, recorded.encoder.take(), cb, events, split)
+     }
+@@ -4128,12 +4154,14 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// What a command buffer's walk does once, before its first op, whatever ranges it is
+     /// walked in: finds the names of its op stream `ops` ([`Self::find_named`]), and forgets
+     /// what an earlier walk on the handle noted of device caches.
+-    fn walk_begins(&self, ops: &[u8]) {
++    fn walk_begins(&self, ops: &[u8], uses: Option<&super::surface_cache::Uses<P>>) {
+         #[cfg(test)]
+         (self.shared.walks_begun).fetch_add(1, Ordering::Relaxed);
+         self.find_named(ops);
++        self.find_skippable(ops, uses);
+         self.shapes_written.borrow_mut().clear();
+         self.shapes_in_buffer.borrow_mut().clear();
++        self.shapes_behind.borrow_mut().clear();
+         self.shapes_named.borrow_mut().clear();
+         self.over_caches.borrow_mut().clear();
+         self.failed.set(Failure::None);
+@@ -4185,6 +4213,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+     fn walk_dealt(
+         &self,
+         ops: &[u8],
++        uses: Option<&super::surface_cache::Uses<P>>,
+         dealt: &Dealt,
+         (queue, seqno): (u64, u64),
+         cb: &mut P::CommandBuffer,
+@@ -4194,7 +4223,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let Some((in_flight, out)) =
+             (split.as_ref()).map(|s| (Arc::clone(&s.in_flight), Arc::clone(&s.out)))
+         else {
+-            return self.walk_ops(ops, cb, events, split);
++            return self.walk_ops(ops, uses, cb, events, split);
+         };
+         let stands = &self.shared.stands;
+         let ends = dealt
+@@ -4220,7 +4249,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 Some(part) => parts.push((part, InFlight::new(&in_flight, &out, stands))),
+                 None => {
+                     drop(parts);
+-                    return self.walk_ops(ops, cb, events, split);
++                    return self.walk_ops(ops, uses, cb, events, split);
+                 }
+             }
+         }
+@@ -4233,7 +4262,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 ours.push_back(part);
+             }
+         }
+-        self.walk_begins(ops);
++        self.walk_begins(ops, uses);
+         let slots = Slots::new(n);
+         let clock = self.shared.platform.clock();
+         let handed = clock.now_mono();
+@@ -4635,6 +4664,62 @@ impl<P: Platform> GraphicsDecoder<P> {
+         fault.outcome
+     }
+ 
++    /// Notes the large shapes none of whose views' ids lies anywhere in the op stream `ops` and
++    /// that cannot be reached indirectly through a residency set (`RGFX_SURFACE_USE_RESIDENT`) or
++    /// an indirect command buffer. Ids are looked for at every four bytes, whatever op holds them,
++    /// so `useResource:` and any op of a kind unknown here still count; bytes that only look like
++    /// an id cost a copy, never a stale read.
++    fn find_skippable(&self, ops: &[u8], uses: Option<&super::surface_cache::Uses<P>>) {
++        let mut reported: Vec<u64> = Vec::new();
++        let mut resident = self.resident_blocks.borrow_mut();
++        resident.clear();
++        let mut has_icb = false;
++        for (tag, body) in op_bodies(ops) {
++            match tag {
++                RGFX_OP_SURFACE_USE => {
++                    if let Ok((use_op, _)) = RgfxOpSurfaceUse::read_from_prefix(body) {
++                        if use_op.flags & RGFX_SURFACE_USE_RESIDENT != 0
++                            && !resident.contains(&use_op.block_offset)
++                        {
++                            resident.push(use_op.block_offset);
++                        }
++                        if use_op.flags & RGFX_SURFACE_USE_RESIDENT_REPORTED != 0
++                            && !reported.contains(&use_op.block_offset)
++                        {
++                            reported.push(use_op.block_offset);
++                        }
++                    }
++                }
++                RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
++                | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
++                | RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER
++                | RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT => {
++                    has_icb = true;
++                }
++                _ => {}
++            }
++        }
++        self.has_icb.set(has_icb);
++        let mut candidates = if has_icb || reported.is_empty() {
++            Vec::new()
++        } else {
++            self.surface_caches
++                .lazy_shapes(uses, self.walk_counted.get())
++        };
++        if !candidates.is_empty() {
++            candidates
++                .retain(|(block, _, _)| reported.contains(block) && !resident.contains(block));
++        }
++        drop(resident);
++        if !candidates.is_empty() {
++            for at in ops.windows(8).step_by(4) {
++                let id = at.try_into().map_or(0, u64::from_le_bytes);
++                candidates.retain(|(_, _, views)| !views.contains(&id));
++            }
++        }
++        *self.skippable.borrow_mut() = candidates.into_iter().map(|(_, shape, _)| shape).collect();
++    }
++
+     /// Finds the first [`NAMES_AT_ONCE`] objects of the current context that the compute and
+     /// render ops of the command buffer's op stream `ops` name ([`each_named`]), of the first
+     /// [`NAMES_READ`] names, and that its view of the context's table has not found yet, in that
+@@ -4783,8 +4868,17 @@ impl<P: Platform> GraphicsDecoder<P> {
+         if written.is_empty() && over.is_empty() {
+             return;
+         }
+-        let (failure, in_buffer) = self.surface_caches.reconcile_shapes(cb, &written, &over);
++        let skippable = self.skippable.borrow();
++        let (failure, in_buffer, behind) =
++            (self.surface_caches).reconcile_shapes(cb, &written, &over, &skippable);
+         self.fail(failure);
++        let mut noted = self.shapes_behind.borrow_mut();
++        for pair in behind {
++            if !noted.contains(&pair) {
++                noted.push(pair);
++            }
++        }
++        drop(noted);
+         if !in_buffer.is_empty() {
+             let mut noted = self.shapes_in_buffer.borrow_mut();
+             for pair in in_buffer {
+@@ -4795,6 +4889,16 @@ impl<P: Platform> GraphicsDecoder<P> {
+         }
+     }
+ 
++    /// Copies into the shapes the walk left behind ([`Self::reconcile_shapes`]) their caches'
++    /// buffers, in `cb` with no encoder open: at the walk's end, and before each signal of an
++    /// event, behind which another command buffer or the display may read them.
++    fn fill_behind(&self, cb: &P::CommandBuffer) {
++        let behind = std::mem::take(&mut *self.shapes_behind.borrow_mut());
++        if !behind.is_empty() {
++            self.fail(self.surface_caches.fill_behind(cb, &behind));
++        }
++    }
++
+     /// [`Self::walk_ops`]'s walk, `encoder` the one it holds open, `split` where it may commit
+     /// the buffer in parts ([`Self::split_here`]), each next part then `cb`.
+     fn walk(
+@@ -4840,6 +4944,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     if event && RgfxOpEvent::read_from_prefix(body).is_ok() {
+                         self.events_walked.set(self.events_walked.get() + 1);
+                     }
++                    if tag == RGFX_OP_SIGNAL_EVENT && encoder.is_none() {
++                        self.fill_behind(cb);
++                    }
+                     self.framing_op((tag, body, &ops[len..]), cb, encoder, events)?;
+                     if tag == RGFX_OP_ENCODER_END {
+                         self.reconcile_shapes(cb);
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 41cb30c657023d0359c7f771fdeb74787fa6b401..ff73816434902d70af5717bc6b12927f3510f92c 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -1947,9 +1947,20 @@ pub struct GraphicsDecoder<P: Platform> {
+     /// its block and once, each held until the buffer's finish marks it dirty
+     /// ([`Self::note_shape`]).
+     shapes_written: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
++    /// The large shapes no op of the command buffer being walked names a view of
++    /// ([`Self::find_skippable`]); empty on a handle that began no walk of a whole buffer.
++    skippable: RefCell<Vec<u64>>,
++    /// The shapes, by block and id, that writes over their caches' buffers in the command buffer
++    /// being walked left behind, copied together later in it ([`Self::fill_behind`]).
++    shapes_behind: RefCell<Vec<(u64, u64)>>,
+     /// The shapes, by block and id, whose whole extent was already copied into their cache's
+     /// buffer after their last write in the command buffer being walked ([`Self::reconcile_shapes`]).
+     shapes_in_buffer: RefCell<Vec<(u64, u64)>>,
++    /// The blocks whose `SURFACE_USE` in the command buffer being walked carried
++    /// `RGFX_SURFACE_USE_RESIDENT` (residency-set indirect access).
++    resident_blocks: RefCell<Vec<u64>>,
++    /// Whether the command buffer being walked executes an indirect command buffer.
++    has_icb: Cell<bool>,
+     /// The shapes, each by its block and id, whose views the command buffer being walked named so
+     /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
+     /// the walk did not see is not taken as one of these, whose access the walk judged
+@@ -2326,6 +2337,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+             recording: record::Recording::default(),
+             shapes_written: RefCell::new(Vec::new()),
+             shapes_in_buffer: RefCell::new(Vec::new()),
++            resident_blocks: RefCell::new(Vec::new()),
++            has_icb: Cell::new(false),
+             shapes_named: RefCell::new(Vec::new()),
+             over_caches: RefCell::new(Vec::new()),
+             failed: Cell::new(Failure::None),
+@@ -2333,6 +2346,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+             encoder_shapes: RefCell::new(Vec::new()),
+             encoder_unshaped: RefCell::new(Vec::new()),
+             slot_shapes: RefCell::new(Vec::new()),
++            skippable: RefCell::new(Vec::new()),
++            shapes_behind: RefCell::new(Vec::new()),
+             slot_pipeline: Cell::new(0),
+             slot_addresses: RefCell::new(Vec::new()),
+             in_blit: Cell::new(false),
+@@ -6359,6 +6374,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+ 
+     /// Stores `entry` under `obj_id`, in place of what the id named.
+     fn store(&self, obj_id: u64, entry: Entry<P>) {
++        if let Some(used) = &entry.shape {
++            used.reference.note_view(obj_id);
++        }
+         self.forget_library(obj_id);
+         self.put(obj_id, entry);
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..54d0de9b16f57df8133037ca8bb4da0cc5a3b4e3 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -874,6 +874,14 @@ impl<P: Platform> SurfaceCache<P> {
+     }
+ }
+ 
++/// What [`Caches::reconcile_shapes`] did: how the command buffer fails, the shapes whose whole
++/// extent went into their cache's buffer, and those left behind a write over it, each by its block
++/// and id.
++type Reconciled = (Failure, Vec<(u64, u64)>, Vec<(u64, u64)>);
++
++/// [`SurfaceCaches`]' `lazy_fill_bytes` outside tests: a screen's shape, not an icon's.
++const LAZY_FILL_BYTES: u64 = 8 << 20;
++
+ /// A guest texture, or a view of one, that lies over a device cache's buffer itself,
+ /// not over a shape's image (one that took no shape, or one made over the buffer):
+ /// its hold on the cache, which counts it live while its entry lives
+@@ -3724,6 +3732,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
+     /// Whether a display holds a block ([`Caches::set_shown_over`]); `None` where no display
+     /// shows the caches' surfaces.
+     shown_over: Option<ShownOver>,
++    /// The bytes from which a shape a command buffer names no view of takes a write over the
++    /// buffer later ([`shapes`]' "Textures over the buffer").
++    lazy_fill_bytes: u64,
+     /// The kind of memory every import of the pages for a shape in place lies in, where the
+     /// platform names it before the import (`ApiPlatform::pages_memory_kind`,
+     /// [`Caches::set_in_place`]): what the refusals in place are kept by.
+@@ -4190,6 +4201,7 @@ impl<P: Platform> SurfaceCaches<P> {
+             shape_clock: 0,
+             shape_now: None,
+             shown_over: None,
++            lazy_fill_bytes: LAZY_FILL_BYTES,
+             pages_memory: None,
+             in_place_makes: (0, 0),
+             known_refusals: VecDeque::new(),
+@@ -5748,6 +5760,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         cb: &P::CommandBuffer,
+         block: u64,
+         (written, over): (&[u64], &[std::ops::Range<u64>]),
++        (skippable, behind): (&[u64], &mut Vec<(u64, u64)>),
+         failed: &mut Failure,
+     ) -> (Vec<P::Texture>, Vec<u64>) {
+         let since = self.dirty_since(block);
+@@ -5840,7 +5853,8 @@ impl<P: Platform> SurfaceCaches<P> {
+             }
+         }
+         if !over.is_empty() {
+-            gone.extend(self.take_unshaped_write(cb, block, over, &since, failed));
++            let skips = (skippable, behind);
++            gone.extend(self.take_unshaped_write(cb, block, over, &since, skips, failed));
+         }
+         (gone, in_buffer)
+     }
+@@ -5863,6 +5877,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         block: u64,
+         over: &[std::ops::Range<u64>],
+         since: &[u64],
++        (skippable, behind): (&[u64], &mut Vec<(u64, u64)>),
+         failed: &mut Failure,
+     ) -> Vec<P::Texture> {
+         let Some(cache) = self.by_block.get_mut(&block) else {
+@@ -5876,8 +5891,17 @@ impl<P: Platform> SurfaceCaches<P> {
+         let keep = |s: &shapes::Shape<P::Texture>| {
+             s.plane || s.referenced() || s.dirty || since.contains(&s.id())
+         };
++        // A clean shape no op of the buffer names takes the bytes once, after its writes
++        // ([`Self::fill_behind`]).
++        let later = |s: &shapes::Shape<P::Texture>| {
++            !s.dirty && !since.contains(&s.id()) && skippable.contains(&s.id())
++        };
++        for shape in (cache.shapes.iter()).filter(|s| overlaps(&s.key) && later(s)) {
++            behind.push((block, shape.id()));
++            reims_vgpu_vulkan::answer::count_kind(shapes::FILLS_LATER);
++        }
+         let taking: Vec<u64> = (cache.shapes.iter())
+-            .filter(|s| overlaps(&s.key) && keep(s))
++            .filter(|s| overlaps(&s.key) && keep(s) && !later(s))
+             .map(|s| s.id())
+             .collect();
+         if !taking.is_empty() && !cache.copy_through(MemoryFor::Reconcile) {
+@@ -9972,6 +9996,13 @@ impl<P: Platform> Uses<P> {
+         &self.pages
+     }
+ 
++    /// Its count among the users of the block at `block`'s cache, if its begin counted it.
++    pub(crate) fn block_number(&self, block: u64) -> Option<u64> {
++        self.blocks
++            .iter()
++            .find(|c| c.block == block)
++            .map(|c| c.number)
++    }
+     /// The command buffer's walk saw the shapes `written` written, each by its block, through
+     /// views of their images ([`shapes`]).
+     pub(crate) fn saw_shapes_written(
+@@ -11282,6 +11313,30 @@ impl<P: Platform> Caches<P> {
+         (self.lock().by_block.get(&block)).map(|cache| cache.shapes.any_in_place())
+     }
+ 
++    /// The shapes a command buffer that names none of their views may leave behind, each with those
++    /// views' ids: large ones of the platform's own image that remember all of them.
++    pub(crate) fn lazy_shapes(
++        &self,
++        uses: Option<&Uses<P>>,
++        counted: u64,
++    ) -> Vec<(u64, u64, Vec<u64>)> {
++        let state = self.lock();
++        (state.by_block.iter())
++            .filter(|&(&block, _)| {
++                let upto = uses.and_then(|u| u.block_number(block)).unwrap_or(counted);
++                !state.pending_below(block, upto, true)
++            })
++            .flat_map(|(&block, cache)| cache.shapes.iter().map(move |s| (block, s)))
++            .filter(|(_, s)| !s.plane && s.in_place.is_none() && s.bytes >= state.lazy_fill_bytes)
++            .filter_map(|(block, s)| Some((block, s.id(), s.views()?)))
++            .collect()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn set_lazy_fill_bytes(&self, bytes: u64) {
++        self.lock().lazy_fill_bytes = bytes;
++    }
++
+     /// The hold of a guest texture that lies over the buffer of the block
+     /// at `block`'s cache itself, covering `span` of it, its usage letting a shader write it where
+     /// `writes` ([`Unshaped`]); `None` where the block has no cache.
+@@ -11424,7 +11479,8 @@ impl<P: Platform> Caches<P> {
+         cb: &P::CommandBuffer,
+         written: &[(u64, shapes::ShapeRef)],
+         over: &[(u64, std::ops::Range<u64>)],
+-    ) -> (Failure, Vec<(u64, u64)>) {
++        skippable: &[u64],
++    ) -> Reconciled {
+         let mut blocks: Vec<u64> = (written.iter().map(|(block, _)| *block))
+             .chain(over.iter().map(|(block, _)| *block))
+             .collect();
+@@ -11445,7 +11501,7 @@ impl<P: Platform> Caches<P> {
+             })
+             .collect();
+         let mut gone = Vec::new();
+-        let mut in_buffer = Vec::new();
++        let (mut in_buffer, mut behind) = (Vec::new(), Vec::new());
+         let mut failure = Failure::None;
+         {
+             let mut state = self.lock();
+@@ -11464,8 +11520,9 @@ impl<P: Platform> Caches<P> {
+                 state = self.lock();
+             }
+             for (block, ids, spans) in &by_block {
++                let skips = (skippable, &mut behind);
+                 let (dropped, whole) =
+-                    state.reconcile_shapes(cb, *block, (ids, spans), &mut failure);
++                    state.reconcile_shapes(cb, *block, (ids, spans), skips, &mut failure);
+                 gone.extend(dropped);
+                 for id in whole {
+                     in_buffer.push((*block, id));
+@@ -11481,7 +11538,75 @@ impl<P: Platform> Caches<P> {
+                  release was refused: {refusal}"
+             );
+         }
+-        (failure, in_buffer)
++        (failure, in_buffer, behind)
++    }
++
++    /// Copies into each of the shapes `behind`, by block and id, its cache's buffer in `cb`, once
++    /// for all the writes over it since they were left behind ([`Self::reconcile_shapes`]). Even
++    /// if a later ordered writer has already finished its CPU walk and marked a shape dirty or
++    /// owed, `cb` still encodes its own refill (which runs before that writer on the GPU) while
++    /// preserving those post-deferral obligations for subsequent write-back and refills. How the
++    /// command buffer fails.
++    pub(crate) fn fill_behind(&self, cb: &P::CommandBuffer, behind: &[(u64, u64)]) -> Failure {
++        let mut state = self.lock();
++        let state = &mut *state;
++        let mut failure = Failure::None;
++        let mut blocks: Vec<u64> = behind.iter().map(|(block, _)| *block).collect();
++        blocks.sort_unstable();
++        blocks.dedup();
++        for block in blocks {
++            let Some(cache) = state.by_block.get_mut(&block) else {
++                continue;
++            };
++            let mut preserved = Vec::new();
++            for shape in (cache.shapes.iter_mut()).filter(|s| behind.contains(&(block, s.id()))) {
++                if shape.dirty || shape.owed {
++                    preserved.push((shape.id(), shape.dirty, shape.owed));
++                    shape.dirty = false;
++                }
++            }
++            let copied = shapes::fill_after::<P>(
++                cb,
++                &cache.device,
++                &mut cache.shapes,
++                |s| behind.contains(&(block, s.id())),
++                state.fence.as_ref(),
++                &mut state.counts.shapes,
++            );
++            for (id, dirty, owed) in preserved {
++                if let Some(shape) = cache.shapes.iter_mut().find(|s| s.id() == id) {
++                    shape.dirty |= dirty;
++                    shape.owed |= owed;
++                }
++            }
++            if !copied.recorded() {
++                failure = failure.max(Failure::Internal);
++                for shape in (cache.shapes.iter_mut()).filter(|s| behind.contains(&(block, s.id())))
++                {
++                    shape.owed = true;
++                }
++                copy_refused(
++                    Some(block),
++                    format_args!("a command buffer's writes over its cache's buffer"),
++                );
++            }
++        }
++        failure
++    }
++
++    /// The shapes `behind`, by block and id, owe a fill: the command buffer that left them behind
++    /// ended without it.
++    pub(crate) fn owe_fills(&self, behind: &[(u64, u64)]) {
++        if behind.is_empty() {
++            return;
++        }
++        for shape in (self.lock().by_block.iter_mut())
++            .flat_map(|(block, cache)| cache.shapes.iter_mut().map(move |s| (*block, s)))
++            .filter(|(block, s)| behind.contains(&(*block, s.id())))
++            .map(|(_, s)| s)
++        {
++            shape.owed = true;
++        }
+     }
+ 
+     /// The device's reset is under way, on the thread that resets it, before it waits for the
+@@ -19695,6 +19820,21 @@ pub(super) mod tests {
+         message
+     }
+ 
++    /// A blit copy of texture `from`'s slices into `to`'s.
++    pub(crate) fn slices(from: u64, to: u64) -> (u16, Vec<u8>) {
++        use reims_vgpu_graphics::ops::blit::{
++            RGFX_OP_BLIT_COPY_TEXTURE_SLICES, RgfxBlitOpCopyTextureSlices,
++        };
++        let m = RgfxBlitOpCopyTextureSlices {
++            source_texture_obj_id: from,
++            destination_texture_obj_id: to,
++            slice_count: 1,
++            level_count: 1,
++            ..Default::default()
++        };
++        (RGFX_OP_BLIT_COPY_TEXTURE_SLICES, m.as_bytes().to_vec())
++    }
++
+     /// A copy of a cache into its pages that the platform refuses leaves the cache as not copied:
+     /// the download is answered refused, never done over the pages' older bytes, counted under its
+     /// own code, and the next download copies the cache again and is answered done
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+index 4a9596342b2955cbe75de21faeba26d5891433e9..f943777024391c3c0d4e485b623e9d64416c0637 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+@@ -169,6 +169,16 @@
+ //! buffer's begin does not copy it into the buffer again. A storage shape is marked dirty all the
+ //! same: a shader may write it once more in the command buffer, through an argument buffer with no
+ //! use named, which no encoder's end copies.
++//! A large clean shape (`super::LAZY_FILL_BYTES`) that no op of the command buffer names a view of
++//! takes the buffer's writes over it once ([`FILLS_LATER`]), at the walk's end or before a signal
++//! of an event, not at each encoder's end: a screen's compositor writes it over the buffer many
++//! times a frame, and the display alone reads the texture of another format over it. The copy
++//! stays in the command buffer of the writes, never owed to a later use: a present that comes
++//! before the walk finds nothing owed, waits for the writers alone, and would show the shape a
++//! frame late. The ids are looked for in the whole op stream before the walk; any command buffer
++//! that executes an indirect command buffer, or whose `SURFACE_USE` carries
++//! `RGFX_SURFACE_USE_RESIDENT` for the surface's block, keeps immediate refills so indirect
++//! readers through residency sets or argument buffers always see each encoder's writes.
+ //!
+ //! **Fills.** A new shape owes its fill from the buffer. The first use of the surface, or present
+ //! of it, that finds a shape owing one makes a fill of the shapes alone on the transfer queue,
+@@ -479,6 +489,7 @@
+ //! planes, which Metal makes no view of, and a depth and stencil one takes only one of its aspects
+ //! from a buffer; such a texture lies over the buffer itself, counted.
+ 
++use reims_vgpu_vulkan::core::sync::Mutex;
+ use std::collections::VecDeque;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+@@ -541,6 +552,9 @@ pub(crate) const WRITTEN_BACK: &str = "rt-shape-written-back";
+ pub(crate) const WRITTEN_BACK_BYTES: &str = "rt-shape-written-back-bytes";
+ pub(crate) const OVERLAP_SOURCES: &str = "rt-shape-overlap-sources";
+ pub(crate) const OVERLAP_SOURCE_BYTES: &str = "rt-shape-overlap-source-bytes";
++/// The writes over a cache's buffer left to one copy into a shape rather than copied at once.
++pub(crate) const FILLS_LATER: &str = "rt-shape-fills-later";
++
+ pub(crate) const WHOLE_OUTS: &str = "rt-shape-whole-outs";
+ pub(crate) const WHOLE_OUT_BYTES: &str = "rt-shape-whole-out-bytes";
+ pub(crate) const OVERLAP_COPIES: &str = "rt-shape-overlap-copies";
+@@ -869,6 +883,9 @@ struct Tag {
+     /// why that may pass (the module doc, "What a move costs"); `u64::MAX` once one of them had no
+     /// GPU time given.
+     copy_ns: AtomicU64,
++    /// The guest's object ids of the textures made with a reference to the shape; `None` past
++    /// [`VIEWS_HELD`] of them ([`Shape::views`]).
++    views: Mutex<Option<Vec<u64>>>,
+ }
+ 
+ impl Tag {
+@@ -913,6 +930,9 @@ impl Copied {
+     }
+ }
+ 
++/// The most texture ids a shape remembers: past them it takes every write at once.
++const VIEWS_HELD: usize = 32;
++
+ /// A guest texture's reference to the shape it is a view of (the module doc, "References"):
+ /// taken again with [`ShapeRef::clone_ref`], and let go of by its drop, which takes no lock: the
+ /// last one's tells the table's [`Idle`].
+@@ -925,6 +945,20 @@ impl ShapeRef {
+         ShapeRef(Arc::clone(tag))
+     }
+ 
++    /// The guest's texture `obj_id` holds this reference.
++    pub(crate) fn note_view(&self, obj_id: u64) {
++        let mut views = self.0.views.lock();
++        if let Some(held) = views.as_mut()
++            && !held.contains(&obj_id)
++        {
++            if held.len() < VIEWS_HELD {
++                held.push(obj_id);
++            } else {
++                *views = None;
++            }
++        }
++    }
++
+     /// Another reference to the same shape.
+     pub(crate) fn clone_ref(&self) -> ShapeRef {
+         ShapeRef::of(&self.0)
+@@ -1315,6 +1349,16 @@ impl<T> Shape<T> {
+         self.references() > 0
+     }
+ 
++    /// The ids of every texture that may name it, the promoted plain shapes' among them; `None`
++    /// where it forgot some.
++    pub(crate) fn views(&self) -> Option<Vec<u64>> {
++        let mut all = self.tag.views.lock().clone()?;
++        for tag in &self.took {
++            all.extend(tag.views.lock().as_ref()?);
++        }
++        Some(all)
++    }
++
+     /// Whether a plain shape was promoted into it ([`ShapeTable::promote`]).
+     pub(crate) fn promoted(&self) -> bool {
+         !self.took.is_empty()
+@@ -1565,6 +1609,7 @@ impl<T> ShapeTable<T> {
+             idle: self.idle.clone(),
+             into: AtomicU64::new(0),
+             copy_ns: AtomicU64::new(0),
++            views: Mutex::new(Some(Vec::new())),
+         });
+         let reference = ShapeRef::of(&tag);
+         self.shapes.push(Shape {
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 54a4a7ec0fcb6fe49a0c5d16b8c9125a48cda166..62f87ae06c32c1ac2d322c4f7ee83a52e9411ae9 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -518,9 +518,9 @@ mod tests {
+         NO_REACH, blit_with, blits_with, buffer_bytes, cache_generation, cache_id, complete_one,
+         complete_round, complete_staged, copies, counted, download, download_answered,
+         encoder_message, encoder_with, eventually, fail_one, fail_staged, failed, idle_pieces,
+-        lock_while_read, pages_id, queues, ram_at, ram_bytes, reading, release, surface_texture,
+-        surface_texture_as, surface_textures, surfaces_message, use_flagged, use_surfaces, ways,
+-        write_buffer,
++        lock_while_read, pages_id, queues, ram_at, ram_bytes, reading, release, slices,
++        surface_texture, surface_texture_as, surface_textures, surfaces_message, use_flagged,
++        use_surfaces, ways, write_buffer,
+     };
+     use super::super::surface_pages::tests::{BLOCK, HOLD_AT, Rig, rig};
+     #[cfg(unix)]
+@@ -824,6 +824,449 @@ mod tests {
+         assert_eq!(refreshed(&r.p.call_log().since(mark)), [(cache, 0, colour)]);
+     }
+ 
++    /// The message `message` of one command buffer over [`BLOCK`] with the ops of `then`, another
++    /// such, after its own.
++    fn then_ops(mut message: Vec<u8>, then: &[u8]) -> Vec<u8> {
++        use super::super::surface_cache::tests::surfaces_message;
++        use reims_vgpu_graphics::ops::RgfxCommandBuffer;
++        use zerocopy::{FromBytes as _, IntoBytes as _};
++        let ops = &then[surfaces_message(1, 1, &[(BLOCK, 0, true)], false).len()..];
++        message.extend_from_slice(ops);
++        let mut m = RgfxCommandBuffer::read_from_prefix(&message).unwrap().0;
++        m.header.size = message.len() as u32;
++        m.op_bytes += ops.len() as u64;
++        message[..size_of::<RgfxCommandBuffer>()].copy_from_slice(m.as_bytes());
++        message
++    }
++
++    /// `message` with a blit of texture `from`'s slices into `to`'s after its ops ([`then_ops`]).
++    fn then_blit(message: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
++        use super::super::surface_cache::tests::encoder_message;
++        use reims_vgpu_graphics::ops::RGFX_OP_ENCODER_BEGIN_BLIT;
++        let blit = encoder_message(1, true, RGFX_OP_ENCODER_BEGIN_BLIT, &[slices(from, to)]);
++        then_ops(message, &blit)
++    }
++
++    /// The renders of a command buffer into a surface's texture over the buffer are copied into a
++    /// large shape no op of it names a view of once, after the last of them and in the same
++    /// command buffer, so a present that came before the walk finds the shape whole; where an op
++    /// names a view, each is copied at its encoder's end.
++    #[test]
++    fn a_shape_no_op_of_the_buffer_names_takes_its_writes_over_the_buffer_once() {
++        use super::super::surface_cache::tests::encoder_begin;
++        use reims_vgpu_graphics::ops::{
++            RGFX_OP_ENCODER_BEGIN_RENDER, RgfxRenderPassColorAttachment, RgfxRenderPassDesc,
++        };
++        use zerocopy::IntoBytes as _;
++
++        let mut r = shaped();
++        r.dec.surface_caches.set_lazy_fill_bytes(0);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, &xr10(5, 0, Some((2048, 128))))
++                .unwrap(),
++            Ok(())
++        );
++        let colour = texture_image(&mut r, 21, 80, (32, 8));
++        texture(&mut r, 22, 80, (16, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let pass = RgfxRenderPassDesc {
++            color_count: 1,
++            ..RgfxRenderPassDesc::default()
++        };
++        let attachment = RgfxRenderPassColorAttachment {
++            texture_obj_id: 30,
++            load_action: 2,  // Clear
++            store_action: 1, // Store
++            ..RgfxRenderPassColorAttachment::default()
++        };
++        let mut body = pass.as_bytes().to_vec();
++        body.extend_from_slice(attachment.as_bytes());
++        let render = |cb| encoder_begin(cb, true, (RGFX_OP_ENCODER_BEGIN_RENDER, &body), &[]);
++        let filled = |calls: &[Call]| fills(calls).iter().filter(|f| f.2 == colour).count();
++
++        use reims_vgpu_graphics::ops::{
++            RGFX_OP_SURFACE_USE, RGFX_SURFACE_USE_RESIDENT, RGFX_SURFACE_USE_RESIDENT_REPORTED,
++            RGFX_SURFACE_USE_WRITES, RgfxOpHeader, RgfxOpSurfaceUse,
++        };
++        use zerocopy::FromBytes as _;
++        let with_use_flags = |mut msg: Vec<u8>, extra: u32| {
++            let use_off = size_of::<reims_vgpu_graphics::ops::RgfxCommandBuffer>();
++            let hdr = RgfxOpHeader::read_from_prefix(&msg[use_off..]).unwrap().0;
++            assert_eq!(hdr.tag, RGFX_OP_SURFACE_USE);
++            let body_off = use_off + size_of::<RgfxOpHeader>();
++            let mut use_op = RgfxOpSurfaceUse::read_from_prefix(&msg[body_off..])
++                .unwrap()
++                .0;
++            assert_eq!(use_op.flags, RGFX_SURFACE_USE_WRITES);
++            use_op.flags |= extra;
++            msg[body_off..body_off + size_of::<RgfxOpSurfaceUse>()]
++                .copy_from_slice(use_op.as_bytes());
++            msg
++        };
++
++        // Legacy guest bundle without RGFX_SURFACE_USE_RESIDENT_REPORTED: keeps immediate
++        // refills so older bundles never read stale pixels through residency sets.
++        let mark = r.p.call_log().mark();
++        let legacy = then_ops(render(0x101), &render(0x101));
++        assert_eq!(r.dec.decode(&r.device, &legacy).unwrap(), Ok(()));
++        assert_eq!(
++            filled(&r.p.call_log().since(mark)),
++            2,
++            "unmarked legacy command buffer: each render refills immediately"
++        );
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // Guest bundle reporting residency sets (RGFX_SURFACE_USE_RESIDENT_REPORTED) with no
++        // residency set on this surface: defers both writes to one copy at buffer end.
++        let mark = r.p.call_log().mark();
++        let message = with_use_flags(
++            then_ops(render(0x102), &render(0x102)),
++            RGFX_SURFACE_USE_RESIDENT_REPORTED,
++        );
++        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(filled(&calls), 1, "two writes, one copy, in their buffer");
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let mark = r.p.call_log().mark();
++        use_surfaces(&mut r, 1, 0x103, &[(BLOCK, 0, false)]);
++        assert_eq!(filled(&r.p.call_log().since(mark)), 0, "nothing was owed");
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let mark = r.p.call_log().mark();
++        let twice = with_use_flags(
++            then_ops(render(0x104), &render(0x104)),
++            RGFX_SURFACE_USE_RESIDENT_REPORTED,
++        );
++        let message = then_blit(twice, 21, 22);
++        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
++        assert_eq!(
++            filled(&r.p.call_log().since(mark)),
++            3,
++            "an op names the view: each render at once, and the blit's own write"
++        );
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // Indirect reader through a residency set (RGFX_SURFACE_USE_RESIDENT): the op stream does
++        // not name view 21, yet each render refills `colour` immediately so a later encoder
++        // reading through an argument buffer sees the new pixels.
++        let resident = with_use_flags(
++            then_ops(render(0x105), &render(0x105)),
++            RGFX_SURFACE_USE_RESIDENT_REPORTED | RGFX_SURFACE_USE_RESIDENT,
++        );
++        let mark = r.p.call_log().mark();
++        assert_eq!(r.dec.decode(&r.device, &resident).unwrap(), Ok(()));
++        assert_eq!(
++            filled(&r.p.call_log().since(mark)),
++            2,
++            "residency set on the surface: each render refills immediately"
++        );
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // Walk fault (outer Err(Raise)) after a render encoder deferred a refill: `owe_fills`
++        // must still mark `colour` owed before propagating the fault so the next use refills it.
++        let mut faulting = with_use_flags(render(0x106), RGFX_SURFACE_USE_RESIDENT_REPORTED);
++        let open_hdr = RgfxOpHeader {
++            tag: RGFX_OP_ENCODER_BEGIN_RENDER,
++            flags: 0,
++            len: (size_of::<RgfxOpHeader>() + body.len()) as u32,
++        };
++        faulting.extend_from_slice(open_hdr.as_bytes());
++        faulting.extend_from_slice(&body);
++        let op_bytes = faulting.len() - size_of::<reims_vgpu_graphics::ops::RgfxCommandBuffer>();
++        let mut cb_hdr = reims_vgpu_graphics::ops::RgfxCommandBuffer::read_from_prefix(&faulting)
++            .unwrap()
++            .0;
++        cb_hdr.header.size = faulting.len() as u32;
++        cb_hdr.op_bytes = op_bytes as u64;
++        faulting[..size_of::<reims_vgpu_graphics::ops::RgfxCommandBuffer>()]
++            .copy_from_slice(cb_hdr.as_bytes());
++        let mark = r.p.call_log().mark();
++        assert!(
++            r.dec.decode(&r.device, &faulting).is_err(),
++            "unclosed encoder faults the walk with an outer Raise"
++        );
++        assert_eq!(
++            filled(&r.p.call_log().since(mark)),
++            0,
++            "faulted walk did not encode fill_behind"
++        );
++        let mark = r.p.call_log().mark();
++        use_surfaces(&mut r, 1, 0x107, &[(BLOCK, 0, false)]);
++        assert_eq!(
++            filled(&r.p.call_log().since(mark)),
++            1,
++            "owe_fills marked `colour` owed before propagating the walk fault"
++        );
++        r.p.world().complete_all(CompleteOn::Caller);
++    }
++
++    /// An earlier unfinished writer on the same block excludes it from refill deferral: if the
++    /// earlier resident writer finishes between the later buffer's reconcile and its flush,
++    /// marking the shape dirty, the later buffer must still have encoded its own refill rather
++    /// than letting the earlier dirty mark suppress it.
++    #[test]
++    fn an_earlier_unfinished_writer_prevents_deferring_a_later_buffers_refill() {
++        let mut r = shaped();
++        r.dec.surface_caches.set_lazy_fill_bytes(0);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, &xr10(5, 0, Some((2048, 128))))
++                .unwrap(),
++            Ok(())
++        );
++        let colour = texture_image(&mut r, 21, 80, (32, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let writes = [RgfxOpSurfaceUse {
++            flags: RGFX_SURFACE_USE_WRITES,
++            ..reading(BLOCK, 0)[0]
++        }];
++        let queue = r.device.new_command_queue().unwrap();
++        let first = queue.command_buffer().unwrap();
++        let (_, first_uses) = (r.dec.surface_caches)
++            .before(&r.device, &first, &writes, &NO_REACH)
++            .unwrap();
++        let mut first_uses = first_uses.unwrap();
++
++        let second = queue.command_buffer().unwrap();
++        let second_begin = (r.dec.surface_caches)
++            .before_answering(&r.device, &second, &writes, &NO_REACH, None)
++            .unwrap();
++        let skippable: Vec<u64> = (r.dec.surface_caches)
++            .lazy_shapes(second_begin.uses.as_ref(), second_begin.counted)
++            .into_iter()
++            .map(|(_, shape, _)| shape)
++            .collect();
++
++        let mark = r.p.call_log().mark();
++        let (_, _, behind) = (r.dec.surface_caches).reconcile_shapes(
++            &second,
++            &[],
++            &[(BLOCK, 0..1024)],
++            &skippable,
++        );
++        assert!(
++            behind.is_empty(),
++            "earlier unfinished writer must prevent deferring the later buffer's refill"
++        );
++        let immediate = fills(&r.p.call_log().since(mark))
++            .iter()
++            .filter(|f| f.2 == colour)
++            .count();
++        assert_eq!(
++            immediate, 1,
++            "later buffer's refill must be encoded immediately before the earlier writer finishes"
++        );
++
++        // The earlier resident writer finishes before the later buffer flushes, marking the
++        // shape dirty.
++        let shape = {
++            let entry = r.dec.entry(21).unwrap();
++            entry.shape.as_ref().unwrap().reference.clone_ref()
++        };
++        first_uses.saw_shapes_written([(BLOCK, shape)]);
++        (r.dec.surface_caches)
++            .finish(&r.device, 1, &first, first_uses, || first.commit())
++            .unwrap();
++
++        let _ = (r.dec.surface_caches).fill_behind(&second, &behind);
++        (r.dec.surface_caches)
++            .finish(&r.device, 1, &second, second_begin.uses.unwrap(), || {
++                second.commit()
++            })
++            .unwrap();
++        r.p.world().complete_all(CompleteOn::Caller);
++    }
++
++    /// A later writer on another context ordered after an earlier buffer via `SURFACE_ORDER` can
++    /// finish its CPU walk and mark a deferred shape dirty before the earlier buffer reaches
++    /// `fill_behind()`. The earlier buffer must still encode its deferred refill (for the later
++    /// buffer's GPU Load), while preserving the later writer's dirty flag for subsequent
++    /// write-back.
++    #[test]
++    fn a_later_ordered_writers_dirty_mark_does_not_suppress_an_earlier_buffers_deferred_refill() {
++        let mut r = shaped();
++        let cache = cache_id(&r);
++        r.dec.surface_caches.set_lazy_fill_bytes(0);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, &xr10(5, 0, Some((2048, 128))))
++                .unwrap(),
++            Ok(())
++        );
++        let colour = texture_image(&mut r, 21, 80, (32, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let writes = [RgfxOpSurfaceUse {
++            flags: RGFX_SURFACE_USE_WRITES,
++            ..reading(BLOCK, 0)[0]
++        }];
++        let queue_a = r.device.new_command_queue().unwrap();
++        let queue_b = r.device.new_command_queue().unwrap();
++
++        // Process A begins, has no earlier writer, and defers `colour`'s refill.
++        let cb_a = queue_a.command_buffer().unwrap();
++        let begin_a = (r.dec.surface_caches)
++            .before_answering(&r.device, &cb_a, &writes, &NO_REACH, None)
++            .unwrap();
++        let skippable: Vec<u64> = (r.dec.surface_caches)
++            .lazy_shapes(begin_a.uses.as_ref(), begin_a.counted)
++            .into_iter()
++            .map(|(_, shape, _)| shape)
++            .collect();
++        let mark = r.p.call_log().mark();
++        let (_, _, behind) = (r.dec.surface_caches).reconcile_shapes(
++            &cb_a,
++            &[],
++            &[(BLOCK, 0..1024)],
++            &skippable,
++        );
++        assert_eq!(behind.len(), 1, "process A deferred the refill");
++
++        // Process B begins on another queue ordered after A, finishes its CPU walk first, and
++        // marks `colour` dirty.
++        let cb_b = queue_b.command_buffer().unwrap();
++        let (_, uses_b) = (r.dec.surface_caches)
++            .before(&r.device, &cb_b, &writes, &NO_REACH)
++            .unwrap();
++        let mut uses_b = uses_b.unwrap();
++        let shape = {
++            let entry = r.dec.entry(21).unwrap();
++            entry.shape.as_ref().unwrap().reference.clone_ref()
++        };
++        uses_b.saw_shapes_written([(BLOCK, shape)]);
++        (r.dec.surface_caches)
++            .finish(&r.device, 2, &cb_b, uses_b, || cb_b.commit())
++            .unwrap();
++
++        // Process A now flushes `fill_behind()`: it must still encode A's refill and keep B's
++        // dirty flag set.
++        let _ = (r.dec.surface_caches).fill_behind(&cb_a, &behind);
++        let calls = r.p.call_log().since(mark);
++        let refilled = fills(&calls).iter().filter(|f| f.2 == colour).count();
++        assert_eq!(
++            refilled, 1,
++            "process A must still encode its deferred refill for process B's GPU Load"
++        );
++        (r.dec.surface_caches)
++            .finish(&r.device, 1, &cb_a, begin_a.uses.unwrap(), || cb_a.commit())
++            .unwrap();
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // Process B's dirty state must be preserved so a subsequent use writes `colour` back.
++        let mark = r.p.call_log().mark();
++        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(
++            written_back(&calls),
++            [(colour, cache, 0)],
++            "process B's dirty flag must be preserved after A's deferred refill"
++        );
++        r.p.world().complete_all(CompleteOn::Caller);
++    }
++
++    /// A later ordered writer on another context whose unseen write (e.g. via a residency set)
++    /// marks the block's storage shape dirty and an overlapping plain shape `owed` before the
++    /// earlier buffer reaches `fill_behind()` must not have that `owed` obligation cleared by
++    /// the earlier buffer's deferred refill: the next use writes the storage shape back and then
++    /// refills the plain shape.
++    #[test]
++    fn an_earlier_deferred_refill_preserves_a_later_unseen_writers_owed_refill() {
++        let mut r = shaped();
++        let cache = cache_id(&r);
++        r.dec.surface_caches.set_lazy_fill_bytes(0);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, &xr10(5, 0, Some((2048, 128))))
++                .unwrap(),
++            Ok(())
++        );
++        let plain = texture_image(&mut r, 21, 80, (32, 8));
++        let storage = texture_as_image(&mut r, 22, 80, (16, 4), 0x2);
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let writes = [RgfxOpSurfaceUse {
++            flags: RGFX_SURFACE_USE_WRITES,
++            ..reading(BLOCK, 0)[0]
++        }];
++        let queue_a = r.device.new_command_queue().unwrap();
++        let queue_b = r.device.new_command_queue().unwrap();
++
++        // Process A begins with no earlier writer and defers the unnamed plain shape's refill
++        // (simulating A naming only the storage shape so `plain` is in `skippable`).
++        let cb_a = queue_a.command_buffer().unwrap();
++        let begin_a = (r.dec.surface_caches)
++            .before_answering(&r.device, &cb_a, &writes, &NO_REACH, None)
++            .unwrap();
++        let mut uses_a = begin_a.uses.unwrap();
++        let plain_id = r.dec.entry(21).unwrap().shape.as_ref().unwrap().reference.id();
++        let storage_id = r.dec.entry(22).unwrap().shape.as_ref().unwrap().reference.id();
++        uses_a.saw_named([(BLOCK, storage_id)]);
++        let skippable: Vec<u64> = (r.dec.surface_caches)
++            .lazy_shapes(Some(&uses_a), begin_a.counted)
++            .into_iter()
++            .filter(|&(_, shape, _)| shape == plain_id)
++            .map(|(_, shape, _)| shape)
++            .collect();
++        let mark = r.p.call_log().mark();
++        let (_, _, behind) = (r.dec.surface_caches).reconcile_shapes(
++            &cb_a,
++            &[],
++            &[(BLOCK, 0..1024)],
++            &skippable,
++        );
++        assert_eq!(behind, [(BLOCK, plain_id)], "process A deferred `plain`");
++
++        // Process B begins on another queue ordered after A, writes the storage shape unseen
++        // (no `saw_shapes_written`), and finishes its CPU walk before A flushes `fill_behind()`:
++        // `take_unseen` marks `storage` dirty and `plain` owed.
++        let cb_b = queue_b.command_buffer().unwrap();
++        let (_, uses_b) = (r.dec.surface_caches)
++            .before(&r.device, &cb_b, &writes, &NO_REACH)
++            .unwrap();
++        let uses_b = uses_b.unwrap();
++        (r.dec.surface_caches)
++            .finish(&r.device, 2, &cb_b, uses_b, || cb_b.commit())
++            .unwrap();
++
++        // Process A now flushes `fill_behind()`: it must still encode A's refill of `plain`
++        // while preserving `plain.owed` set by B's unseen write.
++        let _ = (r.dec.surface_caches).fill_behind(&cb_a, &behind);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(
++            fills(&calls).iter().filter(|f| f.2 == plain).count(),
++            1,
++            "process A must still encode its deferred refill of `plain`"
++        );
++        (r.dec.surface_caches)
++            .finish(&r.device, 1, &cb_a, uses_a, || cb_a.commit())
++            .unwrap();
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // The next use must write B's storage shape back and then refill `plain`.
++        let mark = r.p.call_log().mark();
++        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(
++            written_back(&calls),
++            [(storage, cache, 0)],
++            "next use must write B's storage shape back"
++        );
++        assert_eq!(
++            fills(&calls).iter().filter(|f| f.2 == plain).count(),
++            1,
++            "next use must refill `plain` after B's unseen write"
++        );
++        r.p.world().complete_all(CompleteOn::Caller);
++    }
++
+     /// Each two-plane XR10 texture made over the buffer with its alpha bytes
+     /// is counted ([`XR10_BOTH_PLANES`]), usage 0x8 alone among them; one over plane 1, or of
+     /// write-only usage, which takes its shape, is not.
+@@ -3929,15 +4372,55 @@ mod tests {
+         complete_staged(&r);
+         assert!(downloaded.load(Ordering::SeqCst));
+ 
++        // When a command buffer's SURFACE_USE carries RGFX_SURFACE_USE_RESIDENT, a later dispatch
++        // in the same command buffer may write the shape indirectly through a residency-set
++        // argument buffer after the encoder's whole-extent copy; keep the shape dirty so the next
++        // buffer-backed reader copies its final contents back.
++        {
++            use reims_vgpu_graphics::ops::{
++                RGFX_OP_SURFACE_USE, RGFX_SURFACE_USE_RESIDENT, RgfxOpHeader, RgfxOpSurfaceUse,
++            };
++            use zerocopy::{FromBytes as _, IntoBytes as _};
++            let mut msg = encoder_message(
++                0x105,
++                true,
++                reims_vgpu_graphics::ops::RGFX_OP_ENCODER_BEGIN_BLIT,
++                &[write_op(21, (16, 4))],
++            );
++            let use_off = size_of::<reims_vgpu_graphics::ops::RgfxCommandBuffer>();
++            let hdr = RgfxOpHeader::read_from_prefix(&msg[use_off..]).unwrap().0;
++            assert_eq!(hdr.tag, RGFX_OP_SURFACE_USE);
++            let body_off = use_off + size_of::<RgfxOpHeader>();
++            let mut use_op = RgfxOpSurfaceUse::read_from_prefix(&msg[body_off..])
++                .unwrap()
++                .0;
++            use_op.flags |= RGFX_SURFACE_USE_RESIDENT;
++            msg[body_off..body_off + size_of::<RgfxOpSurfaceUse>()]
++                .copy_from_slice(use_op.as_bytes());
++            assert_eq!(r.dec.decode(&r.device, &msg).unwrap(), Ok(()));
++            assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 3);
++            r.p.world().complete_all(CompleteOn::Caller);
++
++            let mark = r.p.call_log().mark();
++            use_surfaces(&mut r, 1, 0x106, &[(BLOCK, 0, false)]);
++            let calls = r.p.call_log().since(mark);
++            assert_eq!(
++                written_back(&calls),
++                [(a, cache, 0)],
++                "resident block keeps shape dirty so a later indirect write reaches the buffer"
++            );
++            r.p.world().complete_all(CompleteOn::Caller);
++        }
++
+         destroy(&mut r, 30);
+         let mark = r.p.call_log().mark();
+-        write(&mut r, 0x105, 21, (16, 4));
++        write(&mut r, 0x107, 21, (16, 4));
+         let calls = r.p.call_log().since(mark);
+         assert!(
+             overlaps(&calls, &[a]).0.is_empty(),
+             "no texture over the buffer"
+         );
+-        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 2);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 3);
+     }
+ 
+     /// A storage shape stays dirty though its encoder's end copied its whole extent into the
+@@ -4024,7 +4507,7 @@ mod tests {
+             entry.shape.as_ref().unwrap().reference.clone_ref()
+         };
+         let written = [(BLOCK, shape.clone_ref())];
+-        let (failure, in_buffer) = caches.reconcile_shapes(&writer, &written, &[]);
++        let (failure, in_buffer, _) = caches.reconcile_shapes(&writer, &written, &[], &[]);
+         assert_eq!(failure, surface_cache::Failure::None);
+         assert_eq!(in_buffer, [(BLOCK, shape.id())]);
+         writer_uses.saw_shapes_written(written);
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index da45a5c78c5f918427844bfecc312b229fe17280..96924405c34efa803f7437ff64430af5848df1cd 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4588,7 +4588,7 @@ - (void)rgfxNoteResidentSurfaces
+ 				if (indirect &&
+ 				    (usage == MTLTextureUsageUnknown || (usage & MTLTextureUsageShaderWrite) != 0))
+ 					rgfxIOSurfaceNoteWrite(enc, surface);
+-				rgfxIOSurfaceNoteUse(enc, surface);
++				rgfxIOSurfaceNoteResidentUse(enc, surface);
+ 			}
+ 		}
+ 	};
+diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
+index 2d545b638aef7ee4fa14910374e755bce751edf1..05b5e5a40ffeab453bfc7f5b490d9f118bb425e7 100644
+--- a/guest/bundle/src/RgfxEncoder.hpp
++++ b/guest/bundle/src/RgfxEncoder.hpp
+@@ -453,6 +453,18 @@ public:
+ 	}
+ 	/// The compiles recorded so far, which the caller now holds.
+ 	std::vector<std::shared_ptr<std::atomic<bool>>> takeCompiles() { return std::move(m_compiles); }
++	/// Records that a residency set on the command buffer or its queue holds a texture over
++	/// `shadow`, so a shader may read it indirectly without naming the texture in the op stream.
++	void noteSurfaceResidentUse(std::shared_ptr<void> shadow)
++	{
++		if (m_surfaceResidentUses.empty() || m_surfaceResidentUses.back() != shadow)
++			m_surfaceResidentUses.push_back(std::move(shadow));
++	}
++	/// The residency-set surface uses recorded so far, which the caller now holds.
++	std::vector<std::shared_ptr<void>> takeSurfaceResidentUses()
++	{
++		return std::move(m_surfaceResidentUses);
++	}
+ 	/// Records that a draw or dispatch of the command buffer may write a texture through an
+ 	/// argument buffer: its function's arguments are unknown, or one of its argument buffers
+ 	/// writes textures (RgfxSurfaceBindings::noteWrites). A texture a residency set holds is
+@@ -863,6 +875,7 @@ private:
+ 	uint64_t m_keepStamp;
+ 	std::vector<std::shared_ptr<void>> m_surfaceWrites;
+ 	std::vector<std::shared_ptr<void>> m_surfaceUses;
++	std::vector<std::shared_ptr<void>> m_surfaceResidentUses;
+ 	std::vector<std::shared_ptr<void>> m_surfaceSyncs;
+ 	std::vector<RgfxShadowUse> m_shadowUses;
+ 	std::vector<std::shared_ptr<std::atomic<bool>>> m_compiles;
+diff --git a/guest/bundle/src/RgfxIOSurface.h b/guest/bundle/src/RgfxIOSurface.h
+index c377d4652277dccafd89d381e3bb55d683c6d71f..b505972bc1983ee6051cb6a81192bf3f90a8ab77 100644
+--- a/guest/bundle/src/RgfxIOSurface.h
++++ b/guest/bundle/src/RgfxIOSurface.h
+@@ -304,6 +304,12 @@ struct RgfxSurfaceRefillAsk {
+ 	uint64_t gen;
+ };
+ 
++/// Like rgfxIOSurfaceNoteUse, for a texture held by a residency set on the command buffer or its
++/// queue: sets RGFX_SURFACE_USE_RESIDENT on the surface's SURFACE_USE op so the host does not
++/// defer overlapping shape refills past an indirect shader read.
++void rgfxIOSurfaceNoteResidentUse(RgfxEncoder *_Nullable enc,
++                                  __unsafe_unretained id _Nullable resource);
++
+ /// At a commit: names in `enc`'s op stream, before its first encoder, each cached surface the
+ /// buffer uses (rgfxIOSurfaceNoteUse) or writes (`writes`, taken from `enc`), once each
+ /// (RGFX_OP_SURFACE_USE): its block, its CPU generation as the kext left it at the surface's last
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index faded8696586324aac84bfa31e8c3984fc2ed6a3..f959975b699b8e777ebd8d920b3008789930fd19 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -2328,6 +2328,17 @@ void rgfxIOSurfaceNoteUse(RgfxEncoder *enc, __unsafe_unretained id resource)
+ 	}
+ }
+ 
++void rgfxIOSurfaceNoteResidentUse(RgfxEncoder *enc, __unsafe_unretained id resource)
++{
++	if (enc == nullptr)
++		return;
++	const std::shared_ptr<RgfxSurfaceShadow> *view = rgfxSurfaceView(resource);
++	if (view == nullptr)
++		return;
++	enc->noteSurfaceResidentUse(*view);
++	rgfxIOSurfaceNoteUse(enc, resource);
++}
++
+ void rgfxIOSurfaceSetRefill(bool on)
+ {
+ 	gRefill.store(on, std::memory_order_relaxed);
+@@ -2377,18 +2388,18 @@ static void nameSlots(const RgfxSurfaceWriters *rec, uint64_t own,
+     std::vector<RgfxSurfaceRefillAsk> *refills)
+ {
+ 	std::vector<std::shared_ptr<void>> uses = enc->takeSurfaceUses();
++	std::vector<std::shared_ptr<void>> residentUses = enc->takeSurfaceResidentUses();
+ 	if (gCachedLive.load(std::memory_order_relaxed) == 0)
+ 		return uses;
+ 	std::vector<RgfxSurfaceShadow *> named;
+ 	std::vector<RgfxOpSurfaceUse> ops;
+-	auto name = [&](const std::shared_ptr<void> &p, bool writes) {
++	auto name = [&](const std::shared_ptr<void> &p, uint32_t extraFlags) {
+ 		auto *s = static_cast<RgfxSurfaceShadow *>(p.get());
+ 		if (!s->cached)
+ 			return;
+ 		auto it = std::find(named.begin(), named.end(), s);
+ 		if (it != named.end()) {
+-			if (writes)
+-				ops[it - named.begin()].flags |= RGFX_SURFACE_USE_WRITES;
++			ops[it - named.begin()].flags |= extraFlags;
+ 			return;
+ 		}
+ 		named.push_back(s);
+@@ -2396,7 +2407,7 @@ static void nameSlots(const RgfxSurfaceWriters *rec, uint64_t own,
+ 		op.block_offset = s->block.offset;
+ 		// As the kext left it at the surface's last read-write CPU lock, in any process.
+ 		op.cpu_gen = __atomic_load_n(&s->header->cpuGen, __ATOMIC_ACQUIRE);
+-		op.flags = writes ? RGFX_SURFACE_USE_WRITES : 0;
++		op.flags = extraFlags | RGFX_SURFACE_USE_RESIDENT_REPORTED;
+ 		// The read-write lock that moved the surface to this generation has been let go since its
+ 		// record settled: the host fills the cache again (refillAt).
+ 		if (gRefill.load(std::memory_order_relaxed) && s->refillAt(op.cpu_gen)) {
+@@ -2406,9 +2417,11 @@ static void nameSlots(const RgfxSurfaceWriters *rec, uint64_t own,
+ 		ops.push_back(op);
+ 	};
+ 	for (const auto &w : writes)
+-		name(w, true);
++		name(w, RGFX_SURFACE_USE_WRITES);
+ 	for (const auto &u : uses)
+-		name(u, false);
++		name(u, 0);
++	for (const auto &r : residentUses)
++		name(r, RGFX_SURFACE_USE_RESIDENT);
+ 	if (!ops.empty())
+ 		enc->prependSurfaceUses(ops.data(), ops.size());
+ 	return uses;
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 2f59b7c1c21079ceb5c6e299ee579097016a32e3..520766615895b107a32769b033c2d283395a4dd0 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -28929,7 +28929,7 @@ static void release(void *c, uint64_t offset)
+ 	auto is = [](const std::vector<RgfxOpSurfaceUse> &got, uint64_t offset, uint64_t gen,
+ 	             uint32_t flags) {
+ 		return got.size() == 1 && got[0].block_offset == offset && got[0].cpu_gen == gen &&
+-		       got[0].flags == flags;
++		       got[0].flags == (flags | RGFX_SURFACE_USE_RESIDENT_REPORTED);
+ 	};
+ 	auto overSurface = [&](IOSurfaceRef s, MTLTextureUsage usage) {
+ 		MTLTextureDescriptor *td =
+@@ -29057,8 +29057,9 @@ static void release(void *c, uint64_t offset)
+ 				id<MTLCommandBuffer> pass = [queue commandBuffer];
+ 				[[pass renderCommandEncoderWithDescriptor:d] endEncoding];
+ 				const std::vector<RgfxOpSurfaceUse> got = uses(pass);
++				const uint32_t want = RGFX_SURFACE_USE_WRITES | RGFX_SURFACE_USE_RESIDENT_REPORTED;
+ 				return got.size() == 2 && got[0].block_offset == first && got[1].block_offset == second &&
+-				       got[0].flags == RGFX_SURFACE_USE_WRITES && got[1].flags == RGFX_SURFACE_USE_WRITES;
++				       got[0].flags == want && got[1].flags == want;
+ 			};
+ 			MTLRenderPassDescriptor *two = [MTLRenderPassDescriptor renderPassDescriptor];
+ 			two.colorAttachments[0].texture = t;
+@@ -29304,19 +29305,19 @@ static bool seeds(void *c, uint32_t surfaceId, uint32_t *lockSeed,
+ 		[set addAllocation:view];
+ 		CHECK(throughSet().empty());
+ 		[set commit];
+-		CHECK(is(throughSet(), block, 18, 0));
++		CHECK(is(throughSet(), block, 18, RGFX_SURFACE_USE_RESIDENT));
+ 		CHECK(encodesNothing().empty());
+ 		[queue addResidencySet:set];
+-		CHECK(is(encodesNothing(), block, 18, 0));
++		CHECK(is(encodesNothing(), block, 18, RGFX_SURFACE_USE_RESIDENT));
+ 		cb = [queue commandBuffer];
+ 		ce = [cb computeCommandEncoder];
+ 		[ce useResource:t usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+ 		[ce endEncoding];
+-		CHECK(is(uses(cb), block, 18, RGFX_SURFACE_USE_WRITES));
++		CHECK(is(uses(cb), block, 18, RGFX_SURFACE_USE_WRITES | RGFX_SURFACE_USE_RESIDENT));
+ 		[queue removeResidencySet:set];
+ 		CHECK(encodesNothing().empty());
+ 		[set removeAllocation:view];
+-		CHECK(is(throughSet(), block, 18, 0));
++		CHECK(is(throughSet(), block, 18, RGFX_SURFACE_USE_RESIDENT));
+ 		[set commit];
+ 		CHECK(throughSet().empty());
+ 		// A texture a shader may write, committed to the set: named written where a dispatch of
+@@ -29339,20 +29340,21 @@ static bool seeds(void *c, uint32_t surfaceId, uint32_t *lockSeed,
+ 		};
+ 		[set addAllocation:w];
+ 		[set commit];
+-		CHECK(is(throughSet(), block, 18, 0));
+-		CHECK(is(dispatchesThroughSet(), block, 18, RGFX_SURFACE_USE_WRITES));
++		CHECK(is(throughSet(), block, 18, RGFX_SURFACE_USE_RESIDENT));
++		CHECK(is(dispatchesThroughSet(), block, 18,
++		         RGFX_SURFACE_USE_WRITES | RGFX_SURFACE_USE_RESIDENT));
+ 		// An indirect command buffer's kernel reaches it the same way.
+ 		cb = [queue commandBuffer];
+ 		[cb useResidencySet:set];
+ 		ce = [cb computeCommandEncoder];
+ 		[ce executeCommandsInBuffer:handle(901) withRange:NSMakeRange(0, 1)];
+ 		[ce endEncoding];
+-		CHECK(is(uses(cb), block, 18, RGFX_SURFACE_USE_WRITES));
++		CHECK(is(uses(cb), block, 18, RGFX_SURFACE_USE_WRITES | RGFX_SURFACE_USE_RESIDENT));
+ 		// One a shader may not write is read only, the dispatch's all the same.
+ 		[set removeAllocation:w];
+ 		[set addAllocation:view];
+ 		[set commit];
+-		CHECK(is(dispatchesThroughSet(), block, 18, 0));
++		CHECK(is(dispatchesThroughSet(), block, 18, RGFX_SURFACE_USE_RESIDENT));
+ #endif
+ 	}
+ 	rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
