@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jean Pierre <jean.pfs2@gmail.com>
+Date: Sat, 26 Dec 2026 02:18:52 -0300
+Subject: [PATCH] guest: skip the load turn the drawing texture already holds
+
+A render pass over a turned surface draws in a private texture: a Load
+turns the surface into it, a Store turns it back. A compositor that
+draws the screen in several passes of one command buffer turned it in
+before every pass, although the drawing texture still held what the last
+Store wrote.
+
+Remember the surface last stored from its drawing texture, and skip the
+load turn of the next pass over it. Any surface write, an indirect
+texture write, an event wait, a joined segment, or a turned attachment
+or resolve ends the memory.
+
+Measured on a Galaxy Z Fold 8 (Adreno), App Library scroll: load turns
+per frame 7 to 1, GPU time per frame 50.9 to 45.4 ms. No clear frame
+rate change on its own.
+
+Upstream-Status: Inappropriate [iDroid-specific rotated surface]
+Signed-off-by: Jean Pierre <jean.pfs2@gmail.com>
+---
+ guest/bundle/Makefile                  |   9 +-
+ guest/bundle/src/RgfxCommandObjects.mm |  10 ++
+ guest/bundle/src/RgfxEncoder.cpp       |   2 +
+ guest/bundle/src/RgfxEncoder.hpp       |  12 +-
+ guest/bundle/src/RgfxRotatedSurface.h  |  10 +-
+ guest/bundle/src/RgfxRotatedSurface.mm |  25 +++-
+ guest/bundle/tests/rotated_tests.mm    | 193 +++++++++++++++++++++++++
+ 7 files changed, 252 insertions(+), 9 deletions(-)
+ create mode 100644 guest/bundle/tests/rotated_tests.mm
+
+diff --git a/guest/bundle/Makefile b/guest/bundle/Makefile
+index 3ae29ef2e739755f6855dad7b5300d6d6394f480..c0e4e1f7ff1767207aa2d17b7d93cd465554ab97 100644
+--- a/guest/bundle/Makefile
++++ b/guest/bundle/Makefile
+@@ -185,6 +185,7 @@ WRAP_OBJ_NAT   = $(WRAP_SRCS:src/%.mm=$(BUILD)/obj/$(NATIVE)/shell/%.o)
+ SER_TESTBIN   = $(BUILD)/serializer_tests
+ AIR_TESTBIN   = $(BUILD)/air_arguments_test
+ SHELL_TESTBIN = $(BUILD)/shell_tests
++ROTATED_TESTBIN = $(BUILD)/rotated_tests
+ INHERIT_TESTBIN = $(BUILD)/inherited_tests
+ MEMBERS_TESTBIN = $(BUILD)/protocol_members_tests
+ TOOLS_TESTBIN = $(BUILD)/metal_tools_tests
+@@ -248,6 +249,11 @@ $(SHELL_TESTBIN): $(CORE_OBJ_ARCH) $(WRAP_OBJ_ARCH) $(SHELL_TESTSRCS) $(HEADERS)
+ 	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(PROTOCOL_QUIET) -I tests \
+ 		$(CORE_OBJ_ARCH) $(WRAP_OBJ_ARCH) $(SHELL_TESTSRCS) $(FRAMEWORKS) -framework CoreVideo -o $@
+ 
++$(ROTATED_TESTBIN): $(CORE_OBJ_ARCH) $(WRAP_OBJ_ARCH) tests/rotated_tests.mm $(HEADERS) $(TESTHEADERS) Makefile
++	@mkdir -p $(@D)
++	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(PROTOCOL_QUIET) -I tests \
++		$(CORE_OBJ_ARCH) $(WRAP_OBJ_ARCH) tests/rotated_tests.mm $(FRAMEWORKS) -framework CoreVideo -o $@
++
+ # A Core Image kernel library, compiled from tests/ci_kernel.metal for the shell tests' extern
+ # functions; built here, never committed. Built for macOS 14 and Metal 3.1: a guest's Metal on
+ # macOS 26 refuses the macOS 27 SDK's default language version and deployment target.
+@@ -507,13 +513,14 @@ $(VIDEO_DRIVER_TESTBIN): $(VIDEO_DRIVER_TESTOBJS) tests/video_driver_tests.cpp $
+ test: $(SER_TESTBIN) $(AIR_TESTBIN) $(AIR_LIB) $(AIR_OLD_LIB) $(AIR_11_LIB) $(AIR_REFLECTED) $(ORACLE_REFLECTION_LIB) \
+ 	$(ORACLE_OVERLAP_LIB) $(ORACLE_FNREFLECT_LIB) $(STAGE_ATTRIBUTES_LIB) $(PREDICATED_ARGUMENTS_LIB) \
+ 	$(UNDECIDED_LOCATIONS_LIB) \
+-	$(SHELL_TESTBIN) $(CI_KERNEL) $(STITCHABLE) $(STITCH_CONSTANTS) $(PATCH_LIB) $(STAGE_IN_ORACLE_LIB) \
++	$(ROTATED_TESTBIN) $(SHELL_TESTBIN) $(CI_KERNEL) $(STITCHABLE) $(STITCH_CONSTANTS) $(PATCH_LIB) $(STAGE_IN_ORACLE_LIB) \
+ 	$(INHERIT_TESTBIN) \
+ 	$(MEMBERS_TESTBIN) $(TOOLS_TESTBIN) $(VIDEO_TESTBIN) $(VIDEO_H265_TESTBIN) $(VIDEO_DRIVER_TESTBIN) \
+ 	$(BUNDLEBIN) \
+ 	$(WRAP_OBJ_NAT) $(CORE_OBJ_NAT)
+ 	bash tests/bundle_exit_check.sh $(BUNDLEBIN) $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH)
+ 	arch -$(ARCH) $(SER_TESTBIN)
++	arch -$(ARCH) $(ROTATED_TESTBIN)
+ 	RGFX_AIR_ARGUMENTS=$(AIR_LIB) RGFX_AIR_MODULE=$(AIR_MODULE) RGFX_AIR_ARGUMENTS_OLD=$(AIR_OLD_LIB) \
+ 		RGFX_AIR_ARGUMENTS_11=$(AIR_11_LIB) RGFX_ORACLE_REFLECTION=$(ORACLE_REFLECTION_LIB) \
+ 		RGFX_COMMITTED_METALLIBS=$(COMMITTED_METALLIBS) arch -$(ARCH) $(AIR_TESTBIN)
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index ef3c999f2265069d17162bb8bbe112b8c3d884c7..7ae4e9ca3b164cacb470c9a3f67af91ce7245a13 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -2370,6 +2370,16 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+ 	return [self rgfxRenderEncoder:renderPassDescriptor rotateTargets:YES];
+ }
+ 
++- (std::shared_ptr<void> &)rgfxTurnSynced
++{
++	return _encoder->turnSynced();
++}
++
++- (BOOL)rgfxIndirectTextureWrites
++{
++	return _encoder->indirectTextureWrites() ? YES : NO;
++}
++
+ - (nullable id<MTLRenderCommandEncoder>)rgfxRenderEncoder:(MTLRenderPassDescriptor *)renderPassDescriptor
+                                             rotateTargets:(BOOL)rotate
+ {
+diff --git a/guest/bundle/src/RgfxEncoder.cpp b/guest/bundle/src/RgfxEncoder.cpp
+index 433d23a8b56932b5fd8b53c2d8fd6f28988d6839..da23998b90ef3d5a07a5b1e29d1f738b2b072835 100644
+--- a/guest/bundle/src/RgfxEncoder.cpp
++++ b/guest/bundle/src/RgfxEncoder.cpp
+@@ -659,6 +659,7 @@ void RgfxEncoder::waitEvent(RgfxObjId event, uint64_t value)
+ 	b.event_obj_id = event;
+ 	b.value = value;
+ 	appendOp(RGFX_OP_WAIT_EVENT, &b, sizeof(b));
++	m_turnSynced.reset(); // what the wait is for may write a turned surface
+ }
+ 
+ void RgfxEncoder::queueBarrier(uint64_t after, uint64_t before)
+@@ -2333,6 +2334,7 @@ template <typename T> void appendAll(std::vector<T> &to, std::vector<T> &from)
+ void RgfxEncoder::appendSegment(RgfxEncoder &segment, uint32_t reset,
+                                 const RgfxRenderTargetSize &target)
+ {
++	m_turnSynced.reset(); // the segment's writes are not told apart
+ 	// Metal's default of each kind the segment before set (MTLRenderCommandEncoder.h).
+ 	if (reset & kRgfxRenderStateCullMode)
+ 		renderSetCullMode(0); // MTLCullModeNone
+diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
+index 6943e27f30f41902f08611e6b3ae8b4f7c93ecde..3452b4e86ae360c4ec60ae73087cec9ec879753f 100644
+--- a/guest/bundle/src/RgfxEncoder.hpp
++++ b/guest/bundle/src/RgfxEncoder.hpp
+@@ -668,6 +668,7 @@ public:
+ 	/// to the surface's pages. Held until taken.
+ 	void noteSurfaceWrite(std::shared_ptr<void> shadow)
+ 	{
++		m_turnSynced.reset();
+ 		if (m_surfaceWrites.empty() || m_surfaceWrites.back() != shadow)
+ 			m_surfaceWrites.push_back(std::move(shadow));
+ 	}
+@@ -687,7 +688,15 @@ public:
+ 	/// argument buffer: its function's arguments are unknown, or one of its argument buffers
+ 	/// writes textures (RgfxSurfaceBindings::noteWrites). A texture a residency set holds is
+ 	/// reached so with no use named (the Metal shell's rgfxNoteResidentSurfaces).
+-	void noteIndirectTextureWrites() { m_indirectTextureWrites = true; }
++	void noteIndirectTextureWrites()
++	{
++		m_indirectTextureWrites = true;
++		m_turnSynced.reset();
++	}
++	/// The turned surface whose drawing texture still holds what the surface holds (opaque
++	/// here: the Metal shell's RgfxTexture), so a Load over it needs no turn in
++	/// (RgfxRotatedSurface.h). Any write of a surface, a wait and a segment joined end it.
++	std::shared_ptr<void> &turnSynced() { return m_turnSynced; }
+ 	/// Whether a draw or dispatch so far may write a texture through an argument buffer
+ 	/// (noteIndirectTextureWrites).
+ 	bool indirectTextureWrites() const { return m_indirectTextureWrites; }
+@@ -945,6 +954,7 @@ private:
+ 	std::vector<std::shared_ptr<void>> m_surfaceSyncs;
+ 	std::vector<RgfxShadowUse> m_shadowUses;
+ 	bool m_indirectTextureWrites = false;
++	std::shared_ptr<void> m_turnSynced;
+ 	void (*m_keep)(void *, const void *, bool) = nullptr;
+ 	void *m_keepContext = nullptr;
+ 	const void *m_lastKept = nullptr;
+diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
+index c86aea73e7d49f139b3c6ef26bf4c6fbcbf3b9d5..6eb21b59b8156fbde23bd0aa00f56d87ab4e9828 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.h
++++ b/guest/bundle/src/RgfxRotatedSurface.h
+@@ -16,7 +16,9 @@
+  *
+  * Keep the ordinary surface texture for every binding, including its resource ID. Substitute a
+  * Private texture only for a colour attachment or resolve target. A Load draws the plane into it
+- * with the inverse turn, a Store or resolve draws it back before the next encoder. Both use the
++ * with the inverse turn, a Store or resolve draws it back before the next encoder. A Load right
++ * after such a Store, in the same command buffer with no write of a surface or wait between,
++ * finds the drawing texture already holding the plane and takes no turn. Both use the
+  * usual surface tracking (RgfxIOSurface.h). The host needs no rotation support.
+  */
+ 
+@@ -26,6 +28,8 @@
+ #import <IOSurface/IOSurfaceRef.h>
+ #import <Metal/Metal.h>
+ 
++#include <memory>
++
+ NS_ASSUME_NONNULL_BEGIN
+ 
+ /// The descriptor's private rotation, 0 where it has none.
+@@ -41,6 +45,10 @@ id<MTLTexture> _Nullable rgfxNewRotatedSurfaceTexture(id<MTLDevice> device,
+ @protocol RgfxTurnBuffer <MTLCommandBuffer>
+ - (nullable id<MTLRenderCommandEncoder>)rgfxRenderEncoder:(MTLRenderPassDescriptor *)pass
+                                             rotateTargets:(BOOL)rotate;
++/// The command buffer's RgfxEncoder::turnSynced.
++- (std::shared_ptr<void> &)rgfxTurnSynced;
++/// Whether indirect texture writes are possible in this command buffer.
++- (BOOL)rgfxIndirectTextureWrites;
+ @end
+ 
+ /// Returns `pass` unchanged unless it draws into a turned plane. Then returns a copy with the
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index ff59a494ddae120a481b430c293ff85983d08c9a..021eab6372b14962da5ccf9ef5074a645d525de3 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -174,12 +174,12 @@ fragment float4 rgfx_turn_fragment(RgfxTurnVertex in [[stage_in]],
+ }
+ 
+ // Draws `from` into `to` through the turn `rotation` (rgfx_turn_fragment's).
+-static void turnInto(id<RgfxTurnBuffer> buffer, id<MTLTexture> from, id<MTLTexture> to,
++static bool turnInto(id<RgfxTurnBuffer> buffer, id<MTLTexture> from, id<MTLTexture> to,
+                      uint32_t rotation, NSString *label)
+ {
+ 	id<MTLRenderPipelineState> state = turnPipeline(buffer.device, to.pixelFormat);
+ 	if (state == nil)
+-		return;
++		return false;
+ 	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+ 	pass.colorAttachments[0].texture = to;
+ 	pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+@@ -191,6 +191,7 @@ static void turnInto(id<RgfxTurnBuffer> buffer, id<MTLTexture> from, id<MTLTextu
+ 	[encoder setFragmentBytes:&rotation length:sizeof rotation atIndex:0];
+ 	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+ 	[encoder endEncoding];
++	return encoder != nil;
+ }
+ 
+ static void turn(id<RgfxTurnBuffer> buffer, RgfxTexture *surface, bool load)
+@@ -199,8 +200,15 @@ static void turn(id<RgfxTurnBuffer> buffer, RgfxTexture *surface, bool load)
+ 	const uint32_t r = static_cast<uint32_t>(surface.rotation);
+ 	if (load)
+ 		turnInto(buffer, surface, drawn, 4 - r, @"RGFX load turned surface");
+-	else
+-		turnInto(buffer, drawn, surface, r, @"RGFX store turned surface");
++	else if (turnInto(buffer, drawn, surface, r, @"RGFX store turned surface")) {
++		// Set after the turn's own write of the surface, which ends any earlier sync.
++		// Once indirect texture writes are possible in this command buffer, a later
++		// dispatch can write the surface via a residency-set argument buffer without
++		// calling noteIndirectTextureWrites again; never cache a turn sync after that.
++		if (![buffer rgfxIndirectTextureWrites])
++			[buffer rgfxTurnSynced] = std::shared_ptr<void>((void *)CFBridgingRetain(surface),
++			                                                [](void *p) { CFRelease(p); });
++	}
+ }
+ 
+ // A colour attachment's private yInvert, which OpenGL ES sets on the attachments of an EAGL
+@@ -320,8 +328,11 @@ static void loadInverted(id<RgfxTurnBuffer> buffer, id<MTLTexture> target, id<MT
+ 		store.resolveTexture = resolve;
+ 		store.storeAction = a.storeAction;
+ 		if (colour != nil) {
+-			if (a.loadAction == MTLLoadActionLoad)
++			if (a.loadAction == MTLLoadActionLoad &&
++			    [buffer rgfxTurnSynced].get() != (__bridge void *)colour)
+ 				turn(buffer, colour, true);
++			// The pass draws in the drawing texture; only its Store puts them in sync again.
++			[buffer rgfxTurnSynced].reset();
+ 			draw.colorAttachments[i].texture = colour.rgfxRotatedTarget;
+ 		} else if (inverted != nil) {
+ 			id<MTLTexture> drawn = invertedDrawn(inverted);
+@@ -329,8 +340,10 @@ static void loadInverted(id<RgfxTurnBuffer> buffer, id<MTLTexture> target, id<MT
+ 				loadInverted(buffer, inverted, drawn);
+ 			draw.colorAttachments[i].texture = drawn;
+ 		}
+-		if (resolve != nil)
++		if (resolve != nil) {
++			[buffer rgfxTurnSynced].reset();
+ 			draw.colorAttachments[i].resolveTexture = resolve.rgfxRotatedTarget;
++		}
+ 	}
+ 	return draw ?: pass;
+ }
+diff --git a/guest/bundle/tests/rotated_tests.mm b/guest/bundle/tests/rotated_tests.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..80d699193819b71e8c00e05d96d7e21369489a9f
+--- /dev/null
++++ b/guest/bundle/tests/rotated_tests.mm
+@@ -0,0 +1,193 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// rotated_tests: the turns a render pass over a turned surface encodes (RgfxRotatedSurface.mm),
++// with a command buffer, a device and textures that only record what was asked of them.
++
++#import "RgfxRotatedSurface.h"
++#import "RgfxTexture.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++
++#include "RgfxEncoder.hpp"
++#include "rgfx_test_ring.hpp"
++
++@interface FakeTexture : NSObject
++@property(nonatomic, weak) id device;
++@property(nonatomic, strong) id rgfxRotatedTarget;
++@property(nonatomic) NSUInteger rotation;
++@end
++@implementation FakeTexture
++- (MTLPixelFormat)pixelFormat { return MTLPixelFormatBGRA8Unorm; }
++- (void)rgfxSetRotatedTarget:(id)target rotation:(NSUInteger)rotation usage:(MTLTextureUsage)usage
++{
++	(void)usage;
++	_rgfxRotatedTarget = target;
++	_rotation = rotation;
++}
++@end
++
++@interface FakeDevice : NSObject
++@end
++@implementation FakeDevice
++- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d
++{
++	(void)d;
++	FakeTexture *t = [FakeTexture new];
++	t.device = self;
++	return t;
++}
++- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d
++                     iosurface:(IOSurfaceRef)surface
++                         plane:(NSUInteger)plane
++{
++	(void)surface;
++	(void)plane;
++	return [self newTextureWithDescriptor:d];
++}
++- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error
++{
++	(void)source;
++	(void)options;
++	(void)error;
++	return self;
++}
++- (id)newFunctionWithName:(NSString *)name
++{
++	(void)name;
++	return nil;
++}
++- (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)error
++{
++	(void)d;
++	(void)error;
++	return [NSObject new];
++}
++@end
++
++@interface FakeEncoder : NSObject
++@property(nonatomic, copy) NSString *label;
++@end
++@implementation FakeEncoder
++- (void)setRenderPipelineState:(id)state { (void)state; }
++- (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index { (void)texture; (void)index; }
++- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
++{
++	(void)bytes;
++	(void)length;
++	(void)index;
++}
++- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
++{
++	(void)type;
++	(void)start;
++	(void)count;
++}
++- (void)endEncoding {}
++@end
++
++// The command buffer: what it encodes, and the serialiser's record of the surface in sync.
++@interface FakeBuffer : NSObject {
++@public
++	std::unique_ptr<RgfxEncoder> enc;
++}
++@property(nonatomic, strong) FakeDevice *device;
++@property(nonatomic) int loads;
++@property(nonatomic) int stores;
++@end
++@implementation FakeBuffer
++- (id)rgfxRenderEncoder:(MTLRenderPassDescriptor *)pass rotateTargets:(BOOL)rotate
++{
++	(void)rotate;
++	// The turn's own pass writes its attachment, as the real buffer records it.
++	enc->noteSurfaceWrite(std::make_shared<int>(0));
++	FakeEncoder *e = [FakeEncoder new];
++	if (((FakeTexture *)pass.colorAttachments[0].texture).rgfxRotatedTarget != nil)
++		_stores++;
++	else
++		_loads++;
++	return e;
++}
++- (std::shared_ptr<void> &)rgfxTurnSynced { return enc->turnSynced(); }
++- (BOOL)rgfxIndirectTextureWrites { return enc->indirectTextureWrites() ? YES : NO; }
++@end
++
++static void draw(FakeBuffer *cb, id surface, MTLLoadAction load, MTLStoreAction store)
++{
++	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++	pass.colorAttachments[0].texture = surface;
++	pass.colorAttachments[0].loadAction = load;
++	pass.colorAttachments[0].storeAction = store;
++	MTLRenderPassDescriptor *stores = nil;
++	(void)rgfxRotatedPrepare((id<RgfxTurnBuffer>)cb, pass, &stores);
++	CHECK(stores != nil);
++	rgfxRotatedStore((id<RgfxTurnBuffer>)cb, stores);
++}
++
++int main()
++{
++	@autoreleasepool {
++		FakeDevice *device = [FakeDevice new];
++		FakeBuffer *cb = [FakeBuffer new];
++		cb.device = device;
++		TestRing ring(0x8000);
++		RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
++		                      nullptr);
++		cb->enc = std::make_unique<RgfxEncoder>(writer, /*queue*/ 1, /*cb*/ 100);
++		MTLTextureDescriptor *d =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++		                                                       width:64
++		                                                      height:32
++		                                                   mipmapped:NO];
++		IOSurfaceRef plane = IOSurfaceCreate((__bridge CFDictionaryRef)@{
++			(id)kIOSurfaceWidth : @32, (id)kIOSurfaceHeight : @64, (id)kIOSurfaceBytesPerElement : @4 });
++		id surface = rgfxNewRotatedSurfaceTexture((id<MTLDevice>)device, d, plane, 0, 3);
++		id other = rgfxNewRotatedSurfaceTexture((id<MTLDevice>)device, d, plane, 0, 3);
++		CHECK(surface != nil && other != nil);
++
++		// The first Load turns the surface in; the next one finds the drawing texture as stored.
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 1 && cb.stores == 1);
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 1 && cb.stores == 2);
++
++		// Another surface is not the one in sync.
++		draw(cb, other, MTLLoadActionLoad, MTLStoreActionStore);
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 3);
++
++		// Any write of a surface ends the sync.
++		cb->enc->noteSurfaceWrite(std::make_shared<int>(1));
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 4);
++
++		cb->enc->waitEvent(/*event*/ 5, 1);
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 5);
++		auto segment = std::make_unique<RgfxEncoder>(RgfxEncoder::SegmentOf{*cb->enc});
++		cb->enc->appendSegment(*segment, 0, RgfxRenderTargetSize{});
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 6);
++
++		// A pass that discards leaves the drawing texture apart from the surface.
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionDontCare);
++		CHECK(cb.loads == 6);
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 7);
++
++		// Once indirect texture writes become possible (first dispatch sets the flag),
++		// the current sync is cleared and subsequent Stores do not re-establish sync, so
++		// a second indirect-writing dispatch (which does not call noteIndirectTextureWrites
++		// again) never causes the next Load to reuse stale pixels.
++		cb->enc->noteIndirectTextureWrites();
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 8);
++		// Simulate a second indirect-writing dispatch (flag already true -> no call) and Load.
++		CHECK(cb->enc->indirectTextureWrites());
++		draw(cb, surface, MTLLoadActionLoad, MTLStoreActionStore);
++		CHECK(cb.loads == 9);
++
++		std::printf("rotated_tests: OK\n");
++	}
++	return 0;
++}

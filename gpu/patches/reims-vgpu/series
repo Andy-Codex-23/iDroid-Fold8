@@ -63,3 +63,5 @@ cmdbuf-forward-used-color-attachment-mask-to-runtime.patch
 graphics-pass-matrix-only-display-colour-via-flat-ve.patch
 rt_platform-report-copy-refusal-reason-instead-of-pr.patch
 graphics-skip-redundant-shape-write-backs-after-whol.patch
+guest-skip-the-load-turn-the-drawing-texture-already.patch
+graphics-copy-a-screen-s-writes-into-an-unnamed-shap.patch
