@@ -1,7 +1,7 @@
-name: Fold8 fullscreen Android layer
+name: Fold8 native experiment Android layer
 on:
   push:
-    branches: [fold8-native-experiment-enhanced]
+    branches: [fold8-native-experiment]
     paths: ['.github/workflows/fold8-native-experiment.yml']
   workflow_dispatch:
 permissions:
