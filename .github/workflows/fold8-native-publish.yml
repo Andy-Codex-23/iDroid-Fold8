@@ -1,0 +1,58 @@
+name: Publish Fold8 native experiment
+on:
+  push:
+    branches: [fold8-native-release]
+    paths: ['.github/workflows/fold8-native-publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch previous published APK and reconstruct signed enhancement
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist base
+          gh release download fold8-fullscreen-bc3b9f9 --pattern 'iDroid-Fold8-Fullscreen.apk' --dir base
+          python3 - <<'PY'
+          import pathlib,json,hashlib
+          old=pathlib.Path('base/iDroid-Fold8-Fullscreen.apk').read_bytes()
+          literal=pathlib.Path('release-native/patch.bin').read_bytes()
+          meta=json.loads(pathlib.Path('release-native/patch.json').read_text())
+          assert hashlib.sha256(old).hexdigest()==meta['old_sha256']=='51d0d170a950219d9d526a990259f781be2c14cd17f4d53ac8481d16707a0cc8'
+          assert hashlib.sha256(literal).hexdigest()==meta['literal_sha256']
+          new=b''.join((old if typ=='old' else literal)[off:off+n] for typ,off,n in meta['ops'])
+          assert len(new)==meta['new_size']==40607142
+          assert hashlib.sha256(new).hexdigest()==meta['new_sha256']=='a31cb34a24f98239375a208b41d4ab57c40fd4d2662d9d234317edfff7b17e3d'
+          out=pathlib.Path('dist/iDroid-Fold8-Native-Experimental.apk')
+          out.write_bytes(new)
+          pathlib.Path(str(out)+'.sha256').write_text(meta['new_sha256']+'  '+out.name+'\n')
+          PY
+          unzip -tq dist/iDroid-Fold8-Native-Experimental.apk
+          (cd dist && sha256sum -c iDroid-Fold8-Native-Experimental.apk.sha256)
+      - name: Publish pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/notes.md <<'EOF'
+          EXPERIMENTAL / 实验版: Fold8 native guest framebuffer sizes on Android 17 / ARM64.
+          Settings > Display > Fold8 原生分辨率（实验）, enable and restart guest.
+          - Existing kernel --panel 1248x1972 and --panel2 1848x2448 (rotated on host to 2448x1848).
+          - Native mode forces uniform aspect-preserving fit; no stretch or crop. If the actual host viewport differs or the guest fails to switch panels, black borders can remain.
+          - iOS SpringBoard has fixed Duo screen-type assumptions; this build does NOT guarantee native guest Home Screen relayout or fully working widgets. Actual device boot and touch behavior unverified.
+          - Opt-in, disabled by default; turn off and restart to restore previous compatible dimensions. Safe boot bypasses the override. Widget compatibility and mapped-touch logic retained.
+          - Same signing certificate as previous Fold8 custom build. Back up important data; do not uninstall or clear firmware data.
+          - Java compilation, native argument and host geometry tests, rotation/touch transform unit tests, signed APK alignment and integrity verified. Native libraries/assets retained from base.
+          Source: https://github.com/Andy-Codex-23/iDroid-Fold8/tree/9939cd782c494a88b7ee34e56525695b19a2721e
+          Android build: https://github.com/Andy-Codex-23/iDroid-Fold8/actions/runs/53044619609
+          EOF
+          gh release create fold8-native-experimental-9939cd7 dist/iDroid-Fold8-Native-Experimental.apk dist/iDroid-Fold8-Native-Experimental.apk.sha256 --target 9939cd782c494a88b7ee34e56525695b19a2721e --title 'iDroid Fold8 Native Resolution Experimental' --notes-file dist/notes.md --prerelease
+          gh release view fold8-native-experimental-9939cd7 --json url,assets,isPrerelease
