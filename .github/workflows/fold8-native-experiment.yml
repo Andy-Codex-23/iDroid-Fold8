@@ -1,0 +1,61 @@
+name: Fold8 fullscreen Android layer
+on:
+  push:
+    branches: [fold8-native-experiment-enhanced]
+    paths: ['.github/workflows/fold8-native-experiment.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and test Android Java layer
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          jar="$sdk/platforms/android-37.0/android.jar"
+          if [[ ! -f "$jar" ]]; then
+            "$sdkmanager" "platforms;android-37.0"
+          fi
+          test -f "$jar"
+          bt="$sdk/build-tools/$(ls "$sdk/build-tools" | sort -V | tail -1)"
+          mkdir -p work-layer/{classes,hidden,gen,dex,test} output/tools
+          javac -d work-layer/test app/src/dev/idroid/panel/DuoTurns.java tests/android/DuoTurnsTest.java app/src/dev/idroid/panel/DuoViewport.java tests/android/DuoViewportTest.java app/src/dev/idroid/panel/Fold8Native.java tests/android/Fold8NativeTest.java
+          java -cp work-layer/test dev.idroid.panel.Fold8NativeTest
+          java -cp work-layer/test dev.idroid.panel.DuoViewportTest
+          java -cp work-layer/test dev.idroid.panel.DuoTurnsTest
+          "$bt/aapt2" compile --dir app/res -o work-layer/res.zip
+          "$bt/aapt2" link --debug-mode -o output/android-layer.apk -I "$jar" --manifest app/AndroidManifest.xml --java work-layer/gen --version-code "$(git rev-list --count HEAD)" --version-name "$(git describe --tags --match 'v[0-9]*' | sed 's/^v//')-fold8-native-experiment" work-layer/res.zip
+          if [[ -d app/hidden-api ]]; then
+            javac --release 8 -Xlint:-options -cp "$jar" -d work-layer/hidden $(find app/hidden-api -name '*.java')
+          fi
+          cp="$jar:work-layer/hidden"
+          shopt -s nullglob
+          for j in app/libs/runtime/*.jar; do cp="$cp:$j"; done
+          javac --release 8 -Xlint:-options -cp "$cp" -d work-layer/classes $(find app/src work-layer/gen -name '*.java')
+          find work-layer/classes -name '*.class' > work-layer/dex-args.txt
+          for j in app/libs/runtime/*.jar; do printf '%s\n' "$j" >> work-layer/dex-args.txt; done
+          "$bt/d8" --lib "$jar" --min-api 26 --output work-layer/dex @work-layer/dex-args.txt
+          for dex in work-layer/dex/classes*.dex; do
+            "$bt/dexdump" "$dex" > work-layer/dexdump.txt
+            if grep -qE 'Class descriptor.*Landroid/(net/wifi/IWifiManager|bluetooth/IBluetoothManager|app/IActivityManager)' work-layer/dexdump.txt; then exit 1; fi
+          done
+          (cd work-layer/dex && zip -q -j ../../output/android-layer.apk classes*.dex)
+          git rev-parse HEAD > output/revision.txt
+          git diff --exit-code
+          sha256sum output/android-layer.apk > output/android-layer.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fold8-native-experiment-layer
+          path: output/
+          if-no-files-found: error
+          retention-days: 7

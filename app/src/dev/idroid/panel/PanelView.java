@@ -111,7 +111,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final SharedPreferences duoPrefs;
     private volatile int duoMode = DuoViewport.STRETCH;
     private final SharedPreferences.OnSharedPreferenceChangeListener duoPrefsChanged = (prefs, key) -> {
-        if (key == null || DuoViewport.PREF.equals(key)) refreshDuoViewport();
+        if (DuoDisplay.NATIVE_ACTIVE.equals(key)) {
+            refreshDuoViewport();
+            cancelTouches();
+            syncRotation();
+        } else if (key == null || DuoViewport.PREF.equals(key)) refreshDuoViewport();
     };
     private int[] duoPanel;     // guarded by lock: the Duo's panel the screen in use shows (DuoDisplay.shown)
     private long otherPanelSince;  // guarded by lock: since when the other panel's pictures alone come; 0: not
@@ -404,7 +408,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         touchMouse = mac ? new MacTouchMouse(slop, this::sendContacts) : null;
         duo = device == Device.DUO;
         duoPrefs = duo ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
-        if (duoPrefs != null) duoMode = DuoViewport.validMode(duoPrefs.getInt(DuoViewport.PREF, DuoViewport.STRETCH));
+        if (duoPrefs != null) duoMode = DuoDisplay.nativeActive(getContext()) ? DuoViewport.FIT : DuoViewport.validMode(duoPrefs.getInt(DuoViewport.PREF, DuoViewport.STRETCH));
         phoneDisplayPrefs = device == Device.PHONE
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
@@ -925,7 +929,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private void refreshDuoViewport() {
         if (duoPrefs == null) return;
-        int next = DuoViewport.validMode(duoPrefs.getInt(DuoViewport.PREF, DuoViewport.STRETCH));
+        int next = DuoDisplay.nativeActive(getContext()) ? DuoViewport.FIT : DuoViewport.validMode(duoPrefs.getInt(DuoViewport.PREF, DuoViewport.STRETCH));
         if (duoMode == next) return;
         cancelTouches();
         duoMode = next;
@@ -999,7 +1003,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (nativeSize) {
             w = frameWidth;
             h = frameHeight;
-        } else if (!watch && !mac && zoomButton == null
+        } else if (!(duo && DuoDisplay.nativeActive(getContext())) && !watch && !mac && zoomButton == null
                 && (Math.abs(width / displayAspect - height) <= width / (duo ? 80f : 320f)
                     || (aboveNavigationBar && PhoneDisplay.navigationSeam(width, height, w)))) {
             // A guest height rounded to an even point can leave a hairline at either edge. An
@@ -1008,7 +1012,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             w = width;
             h = height;
         }
-        if (duo && duoMode != DuoViewport.FIT) {
+        if (duo && !DuoDisplay.nativeActive(getContext()) && duoMode != DuoViewport.FIT) {
             float[] size = DuoViewport.size(width, height, displayAspect, duoMode);
             w = size[0];
             h = size[1];

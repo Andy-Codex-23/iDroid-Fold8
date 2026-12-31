@@ -220,6 +220,14 @@ final class Kernel {
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        boolean fold8Native = device == Device.DUO && !safe
+                && panelPrefs.getBoolean(DuoDisplay.NATIVE_PREF, false)
+                && !extra.contains("--panel") && !extra.contains("--panel2")
+                && !extra.contains("--phone-display");
+        if (device == Device.DUO) {
+            panelPrefs.edit().putBoolean(DuoDisplay.NATIVE_ACTIVE, fold8Native).commit();
+            if (fold8Native) Fold8Native.addArgs(cmd);
+        }
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);

@@ -18,6 +18,11 @@ import android.view.Display;
  */
 final class DuoDisplay {
     static final int[] OUTER = {1398, 2034}, INNER = {2007, 2853};
+    static final String NATIVE_PREF = "fold8_native_panel_requested", NATIVE_ACTIVE = "fold8_native_panel_active";
+    static boolean nativeActive(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(NATIVE_ACTIVE, false);
+    }
+    static int[] outer(Context c) { return nativeActive(c) ? Fold8Native.OUTER : OUTER; }
     private DuoDisplay() {}
 
     /** Whether the screen in use is the unfolded one (DuoTurns.unfoldedScreen). */
@@ -36,7 +41,8 @@ final class DuoDisplay {
 
     /** The panel iOS shows now: the inner one on the unfolded screen, the outer one on the folded. */
     static int[] shown(Context c) {
-        return onUnfoldedScreen(c) ? INNER : OUTER;
+        return nativeActive(c) ? (onUnfoldedScreen(c) ? Fold8Native.INNER : Fold8Native.OUTER)
+                : (onUnfoldedScreen(c) ? INNER : OUTER);
     }
 
     /**

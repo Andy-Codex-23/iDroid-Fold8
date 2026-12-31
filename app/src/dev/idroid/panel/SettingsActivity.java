@@ -1665,6 +1665,14 @@ public final class SettingsActivity extends Activity {
         if (current == Device.DUO) {
             android.content.SharedPreferences duoPrefs = getSharedPreferences("panel", MODE_PRIVATE);
             LinearLayout duoGroup = group(getString(R.string.duo_viewport_group));
+            ui.switchRow(duoGroup, "Fold8 原生分辨率（实验）",
+                    "内屏 2448×1848，外屏 1248×1972。直接修改虚拟双屏尺寸；不拉伸、不裁剪。iOS 桌面布局可能不兼容，关闭并重启即可恢复。启用后立即重启系统。",
+                    duoPrefs.getBoolean(DuoDisplay.NATIVE_PREF, false),
+                    (button, checked) -> {
+                        duoPrefs.edit().putBoolean(DuoDisplay.NATIVE_PREF, checked).commit();
+                        offerSerialRestart(current.system);
+                    });
+            ui.footer(duoGroup, "原生模式生效时强制等比显示；只有实际画面和屏幕比例一致时才无黑边。下方三种模式仅用于兼容模式。");
             final String[] labels = {getString(R.string.duo_viewport_fit), getString(R.string.duo_viewport_stretch),
                     getString(R.string.duo_viewport_crop)};
             final int selected = DuoViewport.validMode(duoPrefs.getInt(DuoViewport.PREF, DuoViewport.STRETCH));
