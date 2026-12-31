@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duo_viewport_group">iPhone Duo 全屏增强</string>
+    <string name="duo_viewport_mode">显示模式</string>
+    <string name="duo_viewport_fit">原始比例</string>
+    <string name="duo_viewport_stretch">拉伸全屏</string>
+    <string name="duo_viewport_crop">裁剪全屏</string>
+    <string name="duo_viewport_detail">立即生效。拉伸保留完整画面但可能轻微变形；裁剪保留比例但隐藏部分边缘。</string>
+    <string name="duo_widget_compat">小组件渲染兼容模式（实验性）</string>
+    <string name="duo_widget_compat_detail">使用保守的 RenderBox 渲染方式，保留 GPU 合成。重启 iOS 后生效。可能改善空白小组件或图块，若无效可关闭。</string>
+</resources>

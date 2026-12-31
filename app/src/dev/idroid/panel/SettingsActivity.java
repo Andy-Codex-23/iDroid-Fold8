@@ -1662,6 +1662,23 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> panelPrefs.edit()
                             .putBoolean(LockScreen.LOCK_PREF, checked).apply());
         }
+        if (current == Device.DUO) {
+            android.content.SharedPreferences duoPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            LinearLayout duoGroup = group(getString(R.string.duo_viewport_group));
+            final String[] labels = {getString(R.string.duo_viewport_fit), getString(R.string.duo_viewport_stretch),
+                    getString(R.string.duo_viewport_crop)};
+            final int selected = DuoViewport.validMode(duoPrefs.getInt(DuoViewport.PREF, DuoViewport.STRETCH));
+            row(duoGroup, getString(R.string.duo_viewport_mode), labels[selected], v ->
+                    ui.choose(getString(R.string.duo_viewport_mode), labels, selected, which -> {
+                        duoPrefs.edit().putInt(DuoViewport.PREF, which).apply();
+                        render();
+                    }));
+            ui.footer(duoGroup, getString(R.string.duo_viewport_detail));
+            LinearLayout compat = group(null);
+            ui.switchRow(compat, getString(R.string.duo_widget_compat), getString(R.string.duo_widget_compat_detail),
+                    duoPrefs.getBoolean(DuoViewport.WIDGET_COMPAT_PREF, true),
+                    (button, checked) -> duoPrefs.edit().putBoolean(DuoViewport.WIDGET_COMPAT_PREF, checked).apply());
+        }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
         android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);

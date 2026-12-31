@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duo_viewport_group">iPhone Duo display</string>
+    <string name="duo_viewport_mode">Display mode</string>
+    <string name="duo_viewport_fit">Original aspect ratio</string>
+    <string name="duo_viewport_stretch">Stretch to fill</string>
+    <string name="duo_viewport_crop">Crop to fill</string>
+    <string name="duo_viewport_detail">Applies immediately. Stretch preserves all content with slight distortion. Crop preserves proportions but hides the edges.</string>
+    <string name="duo_widget_compat">Widget rendering compatibility (experimental)</string>
+    <string name="duo_widget_compat_detail">Use conservative RenderBox rendering while keeping GPU compositing. Restart iOS to apply. May help blank widgets or tiles; disable if not helpful.</string>
+</resources>

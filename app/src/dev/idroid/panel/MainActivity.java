@@ -78,6 +78,7 @@ public class MainActivity extends Activity {
                 int state = displayRotationState(d);
                 if (state == -1 || state != lastDisplayRotationState) {
                     lastDisplayRotationState = state;
+                    if (Device.current(MainActivity.this) == Device.DUO) panel.cancelTouches();
                     followDuoFold();
                     panel.syncRotation();
                 }
