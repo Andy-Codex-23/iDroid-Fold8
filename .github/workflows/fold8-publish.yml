@@ -1,0 +1,46 @@
+name: Publish verified Fold8 APK
+on:
+  push:
+    branches: [fold8-release-upload]
+    paths: ['.github/workflows/fold8-publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Reassemble exact signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cat release-transfer/part-*.bin > dist/iDroid-Fold8-92dc3b4.apk
+          test "$(stat -c%s dist/iDroid-Fold8-92dc3b4.apk)" = 40603046
+          printf '%s  %s\n' '9cd824d8fd323fe8f84313b4e9d6ac7adf602f67c9a14d5322ffe57f3736b4a4' 'iDroid-Fold8-92dc3b4.apk' > dist/iDroid-Fold8-92dc3b4.apk.sha256
+          (cd dist && sha256sum -c iDroid-Fold8-92dc3b4.apk.sha256)
+          unzip -tq dist/iDroid-Fold8-92dc3b4.apk
+      - name: Publish pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/notes.md <<'EOF'
+          Galaxy Z Fold8 Android 17 / ARM64 experimental build.
+
+          Android layer compiled from commit 92dc3b49f5c67147cb363321d334b07c1d5d94a2 (jeanpfs Fold8 orientation and fold-state patch). Native and guest components retained from the corresponding upstream iPhone Duo build (tiann/iDroid Actions run 51915713189, merge revision 55565993eba3a1aa3deef901b0dd112843f82508). The Android compilation and Java tests completed in Actions run 53038097277.
+
+          APK v2/v3 signing and file alignment checks passed. Not yet tested on the SM-F971U1 physical device. Signed with a separate local certificate; back up firmware and application data before replacing a differently signed installation.
+
+          SHA256: 9cd824d8fd323fe8f84313b4e9d6ac7adf602f67c9a14d5322ffe57f3736b4a4
+
+          Source: https://github.com/Andy-Codex-23/iDroid-Fold8/tree/92dc3b49f5c67147cb363321d334b07c1d5d94a2
+          Build workflow: https://github.com/Andy-Codex-23/iDroid-Fold8/tree/a3413fea6573e05b7ffb7208e51e4da7202fa1a2
+          EOF
+          gh release create fold8-92dc3b4 dist/iDroid-Fold8-92dc3b4.apk dist/iDroid-Fold8-92dc3b4.apk.sha256 --target 92dc3b49f5c67147cb363321d334b07c1d5d94a2 --title 'iDroid Fold8 92dc3b4' --notes-file dist/notes.md --prerelease
+          gh release view fold8-92dc3b4 --json url,assets,isPrerelease
