@@ -1,0 +1,57 @@
+name: Publish Fold8 fullscreen APK
+on:
+  push:
+    branches: [fold8-fullscreen-release]
+    paths: ['.github/workflows/fold8-fullscreen-publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch previous published APK and reconstruct signed enhancement
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist base
+          gh release download fold8-92dc3b4 --pattern 'iDroid-Fold8-92dc3b4.apk' --dir base
+          python3 - <<'PY'
+          import pathlib,json,hashlib
+          old=pathlib.Path('base/iDroid-Fold8-92dc3b4.apk').read_bytes()
+          literal=pathlib.Path('release-fullscreen/patch.bin').read_bytes()
+          meta=json.loads(pathlib.Path('release-fullscreen/patch.json').read_text())
+          assert hashlib.sha256(old).hexdigest()==meta['old_sha256']=='9cd824d8fd323fe8f84313b4e9d6ac7adf602f67c9a14d5322ffe57f3736b4a4'
+          assert hashlib.sha256(literal).hexdigest()==meta['literal_sha256']
+          new=b''.join((old if typ=='old' else literal)[off:off+n] for typ,off,n in meta['ops'])
+          assert len(new)==meta['new_size']==40607142
+          assert hashlib.sha256(new).hexdigest()==meta['new_sha256']=='51d0d170a950219d9d526a990259f781be2c14cd17f4d53ac8481d16707a0cc8'
+          out=pathlib.Path('dist/iDroid-Fold8-Fullscreen.apk')
+          out.write_bytes(new)
+          pathlib.Path(str(out)+'.sha256').write_text(meta['new_sha256']+'  '+out.name+'\n')
+          PY
+          unzip -tq dist/iDroid-Fold8-Fullscreen.apk
+          (cd dist && sha256sum -c iDroid-Fold8-Fullscreen.apk.sha256)
+      - name: Publish pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/notes.md <<'EOF'
+          Fold8 fullscreen enhancement for Android 17 / ARM64.
+          - Settings > Display > iPhone Duo display: original aspect, stretch to fill (default), crop to fill.
+          - Shared rendering and inverse touch coordinate mapping; cancel touches on panel/orientation changes; ignore letterbox taps; test all four rotations and both Fold8 panel sizes.
+          - Experimental widget rendering compatibility (enabled by default): conservative RenderBox path on the next guest boot. It is a workaround, not a verified fix for blank widgets. Disable if not helpful.
+          - Original GPU and iOS guest components remain byte-for-byte unchanged. Same APK signing certificate as the previous Fold8 build, so it should update that build without deleting data. Back up important data first.
+          - Android compilation, viewport/rotation tests, APK v2/v3 signature and alignment verified; no physical-device test yet.
+          
+          Source: https://github.com/Andy-Codex-23/iDroid-Fold8/tree/bc3b9f939aed9c966b0b8b893d176c100658c52f
+          Android build: https://github.com/Andy-Codex-23/iDroid-Fold8/actions/runs/53042481333
+          EOF
+          gh release create fold8-fullscreen-bc3b9f9 dist/iDroid-Fold8-Fullscreen.apk dist/iDroid-Fold8-Fullscreen.apk.sha256 --target bc3b9f939aed9c966b0b8b893d176c100658c52f --title 'iDroid Fold8 Fullscreen Enhanced' --notes-file dist/notes.md --prerelease
+          gh release view fold8-fullscreen-bc3b9f9 --json url,assets,isPrerelease
