@@ -71,6 +71,16 @@ final class LogShare {
         return -1;
     }
 
+    static String duoLayoutReport(Context c) {
+        File home = Kernel.home(c);
+        File dir = new File(home, "root/private/var/mobile/Library");
+        StringBuilder text = new StringBuilder("Fold8 layout diagnostic (numeric metrics only)\n");
+        appendExcerpt(text, new File(dir, "idroid-duo-layout-stock.txt"), 65536);
+        appendExcerpt(text, new File(dir, "idroid-duo-layout-native.txt"), 65536);
+        if (text.indexOf("---") < 0) text.append("尚未生成报告，请启动 iOS 后重试。");
+        return text.toString();
+    }
+
     // A small, editable alternative to an archive. No logcat, crash reports or file listing.
     static String excerpt(Context c) {
         File home = Kernel.home(c);

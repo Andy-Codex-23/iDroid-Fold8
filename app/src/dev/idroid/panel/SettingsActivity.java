@@ -1673,6 +1673,8 @@ public final class SettingsActivity extends Activity {
                         offerSerialRestart(current.system);
                     });
             ui.footer(duoGroup, "原生模式生效时强制等比显示；只有实际画面和屏幕比例一致时才无黑边。下方三种模式仅用于兼容模式。");
+            row(duoGroup, "导出 Fold8 布局诊断", null,
+                    v -> LogShare.shareSummary(this, LogShare.duoLayoutReport(this)));
             final String[] labels = {getString(R.string.duo_viewport_fit), getString(R.string.duo_viewport_stretch),
                     getString(R.string.duo_viewport_crop)};
             final int selected = DuoViewport.validMode(duoPrefs.getInt(DuoViewport.PREF, DuoViewport.STRETCH));

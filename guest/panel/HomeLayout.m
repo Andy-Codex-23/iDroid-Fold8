@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <string.h>
+#include <stdlib.h>
 
 // SpringBoard keeps a layout of the Home Screen, the dock and the App Library for each iPhone's
 // screen (24B156) and gives a screen of any other size a smaller iPhone's: 360x800 points gets
@@ -152,6 +153,7 @@ static BOOL settable(const char *name, const struct Field *field, int count) {
 }
 
 __attribute__((constructor)) static void installHomeLayout(void) {
+  if (getenv("IDROID_DUO_LAYOUT_PROBE")) return;  // Duo probe must observe original layout, not phone interpolation.
   @autoreleasepool {
     Class provider = NSClassFromString(@"SBHDefaultIconListLayoutProvider");
     Method init = class_getInstanceMethod(provider, sel("initWithScreenType:layoutOptions:"));

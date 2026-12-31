@@ -227,6 +227,10 @@ final class Kernel {
         if (device == Device.DUO) {
             panelPrefs.edit().putBoolean(DuoDisplay.NATIVE_ACTIVE, fold8Native).commit();
             if (fold8Native) Fold8Native.addArgs(cmd);
+            if (!safe) {
+                cmd.add("--system-env");
+                cmd.add("IDROID_DUO_LAYOUT_PROBE=" + (fold8Native ? "native" : "stock"));
+            }
         }
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileoSetting = !safe && device == Device.PHONE
