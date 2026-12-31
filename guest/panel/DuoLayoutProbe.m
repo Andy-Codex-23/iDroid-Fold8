@@ -8,7 +8,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-typedef struct { double width, height; } Size;
+typedef struct { double width, height; } DuoSize;
 typedef struct { double x, y, w, h; } Box;
 typedef struct { double t, l, b, r; } Insets;
 #define SEND(T, ...) ((T(*)(id,SEL,##__VA_ARGS__))objc_msgSend)
@@ -43,8 +43,8 @@ static double number(id obj,const char *name) {
 static long count(id obj,const char *name) {
     return checked(obj,name,"Q16@0:8") ? (long)SEND(unsigned long)(obj,sel_registerName(name)) : -1;
 }
-static Size size(id obj,const char *name) {
-    return checked(obj,name,"{CGSize=dd}16@0:8") ? SEND(Size)(obj,sel_registerName(name)) : (Size){-1,-1};
+static DuoSize size(id obj,const char *name) {
+    return checked(obj,name,"{CGSize=dd}16@0:8") ? SEND(DuoSize)(obj,sel_registerName(name)) : (DuoSize){-1,-1};
 }
 static Insets inset(id obj,const char *name) {
     return checked(obj,name,"{UIEdgeInsets=dddd}16@0:8") ? SEND(Insets)(obj,sel_registerName(name)) : (Insets){-1,-1,-1,-1};
@@ -81,7 +81,7 @@ static void configRecord(id self,id layout,id location) {
     id c=object(layout,"layoutConfiguration"), root=object(c,"rootFolderVisualConfiguration");
     if (!c) { record("layout type=%ld location=%s noConfiguration",count(self,"screenType"),locationName(location)); return; }
     long type=count(self,"screenType"), options=count(self,"layoutOptions");
-    Size p=size(c,"portraitListSizeForIconSpacingCalculation"), l=size(c,"landscapeListSizeForIconSpacingCalculation");
+    DuoSize p=size(c,"portraitListSizeForIconSpacingCalculation"), l=size(c,"landscapeListSizeForIconSpacingCalculation");
     Insets i=inset(c,"portraitLayoutInsets"), j=inset(c,"landscapeLayoutInsets"), w=inset(c,"portraitAdditionalWidgetLayoutInsets");
     Insets d=inset(root,"dockListViewInsets"), bg=inset(root,"dockBackgroundViewInsets");
     record("layout type=%ld options=%ld location=%s rows=%ld cols=%ld lrows=%ld lcols=%ld portrait=%.3fx%.3f landscape=%.3fx%.3f",

@@ -2,7 +2,7 @@ name: Fold8 guest layout diagnostics
 on:
   push:
     branches: [fold8-layout-probe]
-    paths: ['.github/workflows/fold8-layout-probe.yml']
+    paths: ['.github/workflows/fold8-layout-probe.yml', 'guest/panel/DuoLayoutProbe.m']
   workflow_dispatch:
 permissions:
   contents: read
