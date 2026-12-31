@@ -1,0 +1,57 @@
+name: Publish Fold8 layout diagnostic APK
+on:
+  push:
+    branches: [fold8-layout-probe-release]
+    paths: ['.github/workflows/fold8-layout-probe-publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Reconstruct verified signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist base
+          gh release download fold8-native-experimental-9939cd7 --pattern 'iDroid-Fold8-Native-Experimental.apk' --dir base
+          python3 - <<'PY'
+          import pathlib,json,hashlib
+          old=pathlib.Path('base/iDroid-Fold8-Native-Experimental.apk').read_bytes()
+          literal=pathlib.Path('release-probe/patch.bin').read_bytes()
+          meta=json.loads(pathlib.Path('release-probe/patch.json').read_text())
+          assert hashlib.sha256(old).hexdigest()==meta['old_sha256']=='a31cb34a24f98239375a208b41d4ab57c40fd4d2662d9d234317edfff7b17e3d'
+          assert hashlib.sha256(literal).hexdigest()==meta['literal_sha256']
+          new=b''.join((old if typ=='old' else literal)[off:off+n] for typ,off,n in meta['ops'])
+          assert len(new)==meta['new_size']==40611238
+          assert hashlib.sha256(new).hexdigest()==meta['new_sha256']=='30cd8b961775392e182b5a794aa3158e3ca792714b79ed5f6c7f31b028608136'
+          out=pathlib.Path('dist/iDroid-Fold8-Layout-Probe.apk')
+          out.write_bytes(new)
+          pathlib.Path(str(out)+'.sha256').write_text(meta['new_sha256']+'  '+out.name+'\n')
+          PY
+          unzip -tq dist/iDroid-Fold8-Layout-Probe.apk
+          (cd dist && sha256sum -c iDroid-Fold8-Layout-Probe.apk.sha256)
+      - name: Publish diagnostic pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/notes.md <<'EOF'
+          Diagnostic build, NOT a completed layout fix.
+          - Includes rebuilt iOS arm64e SpringBoard helper (Xcode 26.6 / iOS SDK 26.5) and updated Android layer.
+          - Records numeric original SpringBoard layout provider types, screen bounds, scales, row/column counts, insets and Dock dimensions in both stock and native modes. Does not modify original Duo provider results.
+          - Settings > Display > 导出 Fold8 布局诊断 shares numeric layout metrics.
+          - Boot in stock mode, use outer/inner screens, then enable native mode and restart, use outer/inner screens, then export. Restore stock mode after the test. No reset or firmware reinstall.
+          - Original native experimental user-visible layout problems remain possible. Physical-device validation and the actual layout adaptation remain pending.
+          - Same signing certificate as earlier Fold8 custom versions; Android and guest compilation and packaging checks passed.
+          Source: https://github.com/Andy-Codex-23/iDroid-Fold8/tree/ee6e1c56348ea7cd3161bbbe24499cf55da1c7b2
+          Build: https://github.com/Andy-Codex-23/iDroid-Fold8/actions/runs/53056118444
+          EOF
+          gh release create fold8-layout-probe-ee6e1c5 dist/iDroid-Fold8-Layout-Probe.apk dist/iDroid-Fold8-Layout-Probe.apk.sha256 --target ee6e1c56348ea7cd3161bbbe24499cf55da1c7b2 --title 'iDroid Fold8 Layout Diagnostic' --notes-file dist/notes.md --prerelease
+          gh release view fold8-layout-probe-ee6e1c5 --json url,assets,isPrerelease
