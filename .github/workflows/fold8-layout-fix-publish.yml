@@ -1,0 +1,63 @@
+name: Publish signed Fold8 layout fix
+on:
+  push:
+    branches: [fold8-layout-fix-release]
+    paths: ['.github/workflows/fold8-layout-fix-publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Reconstruct and validate signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist base
+          gh release download fold8-layout-probe-ee6e1c5 --pattern 'iDroid-Fold8-Layout-Probe.apk' --dir base
+          python3 - <<'PY'
+          import pathlib,json,hashlib
+          old=pathlib.Path('base/iDroid-Fold8-Layout-Probe.apk').read_bytes()
+          literal=pathlib.Path('release-fix/patch.bin').read_bytes()
+          meta=json.loads(pathlib.Path('release-fix/patch.json').read_text())
+          assert hashlib.sha256(old).hexdigest()==meta['old_sha256']=='30cd8b961775392e182b5a794aa3158e3ca792714b79ed5f6c7f31b028608136'
+          assert hashlib.sha256(literal).hexdigest()==meta['literal_sha256']
+          new=b''.join((old if typ=='old' else literal)[off:off+n] for typ,off,n in meta['ops'])
+          assert len(new)==meta['new_size']==40611238
+          assert hashlib.sha256(new).hexdigest()==meta['new_sha256']=='691b9a5d87586b9bc584671c09119332dc892cd50fa41f1cc711309361e24b2e'
+          out=pathlib.Path('dist/iDroid-Fold8-Layout-Fix.apk')
+          out.write_bytes(new)
+          pathlib.Path(str(out)+'.sha256').write_text(meta['new_sha256']+'  '+out.name+'\n')
+          PY
+          unzip -tq dist/iDroid-Fold8-Layout-Fix.apk
+          (cd dist && sha256sum -c iDroid-Fold8-Layout-Fix.apk.sha256)
+          bt="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$bt/zipalign" -c -P 16 4 dist/iDroid-Fold8-Layout-Fix.apk
+          "$bt/apksigner" verify --verbose --print-certs dist/iDroid-Fold8-Layout-Fix.apk > dist/signature.txt
+          grep -F '9bdb5899772acb4c41769bfa88be40b1dcd567c7f38d7513c1c42e3890a92100' dist/signature.txt
+          grep -F 'Verified using v2 scheme (APK Signature Scheme v2): true' dist/signature.txt
+          grep -F 'Verified using v3 scheme (APK Signature Scheme v3): true' dist/signature.txt
+      - name: Publish experimental layout fix pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/notes.md <<'EOF'
+          Fold8 原生分辨率布局实验修复版 / Experimental native portrait layout correction.
+          - Uses the Fold8 native mode diagnostic metrics: outer 416 x 657.333 pt, inner 616 x 816 pt. The original native-pixel display modes are retained.
+          - Native-only correction for recognized SpringBoard portrait root, Dock, Today View and App Library provider layouts, with ABI checks and original-layout fallback; untouched stock mode. Widget, Dock, rotation and physical-device behavior still require real-device validation. Not a finished all-layout fix.
+          - Guest arm64e dylib built on Ubuntu using LLVM 24 development snapshot and community iOS 16.5 SDK after the macOS runners were canceled. Verified iOS Mach-O architecture, authenticated chained fixups and embedded ad-hoc CodeDirectory hashes. No physical-device test.
+          - Android tests passed and unchanged 64 native/guest assets verified byte-for-byte. APK v2/v3 signature and 16 KB alignment verified. Same certificate as previous custom Fold8 diagnostic APK; not the upstream certificate.
+          - Back up your iDroid data first. Test stock and native modes; if the guest fails, restore stock mode. No firmware reinstall intended.
+          Source: https://github.com/Andy-Codex-23/iDroid-Fold8/tree/f11535336c2a392498384fc21e19df1700903bfa
+          Guest build: https://github.com/Andy-Codex-23/iDroid-Fold8/actions/runs/53069111313
+          Android build: https://github.com/Andy-Codex-23/iDroid-Fold8/actions/runs/53062122713
+          EOF
+          gh release create fold8-layout-fix-f115353 dist/iDroid-Fold8-Layout-Fix.apk dist/iDroid-Fold8-Layout-Fix.apk.sha256 --target f11535336c2a392498384fc21e19df1700903bfa --title 'iDroid Fold8 Native Layout Fix (Experimental)' --notes-file dist/notes.md --prerelease
+          gh release view fold8-layout-fix-f115353 --json url,assets,isPrerelease
