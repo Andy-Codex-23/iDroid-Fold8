@@ -52,6 +52,84 @@ static Insets inset(id obj,const char *name) {
 static Box bounds(id obj,const char *name) {
     return checked(obj,name,"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8") ? SEND(Box)(obj,sel_registerName(name)) : (Box){-1,-1,-1,-1};
 }
+static const char *locationName(id loc);
+// Native-only, SpringBoard-local correction. Keep stock behavior untouched.
+static BOOL nativeFix;
+static Box (*originalScreenBounds)(id,SEL);
+static __thread BOOL readingNativeBounds;
+
+static Box correctedScreenBounds(id self, SEL cmd) {
+    Box b=originalScreenBounds(self,cmd);
+    if (readingNativeBounds || !(b.w>0 && b.h>0)) return b;
+    readingNativeBounds=YES;
+    Box n=bounds(self,"nativeBounds");
+    double s=number(self,"scale");
+    readingNativeBounds=NO;
+    // Only the specifically observed Fold8 inner display, never arbitrary screens.
+    if (s!=3.0 || !((n.w==1848 && n.h==2448) || (n.w==2448 && n.h==1848))) return b;
+    // Do not override unknown coordinate spaces; only repair the observed stale pair.
+    if (b.w==669 && b.h==951) { b.w=616; b.h=816; }
+    else if (b.w==951 && b.h==669) { b.w=816; b.h=616; }
+    return b;
+}
+
+static void installNativeScreenFix(void) {
+    Class screen=NSClassFromString(@"UIScreen");
+    Method m=class_getInstanceMethod(screen,sel_registerName("bounds"));
+    if (m && !strcmp(method_getTypeEncoding(m),"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8")) {
+        originalScreenBounds=(void*)method_setImplementation(m,(IMP)correctedScreenBounds);
+        record("native screen bounds correction installed");
+    } else record("native screen bounds ABI unavailable");
+}
+
+static BOOL matchesFullSize(DuoSize p, long type) {
+    return (type==4 && p.width==320 && p.height==693)
+        || (type==31 && p.width==466 && p.height==678)
+        || (type==32 && p.width==669 && p.height==951);
+}
+
+static id correctedLayout(id provider,id layout,id loc) {
+    if (!nativeFix || !layout) return layout;
+    long type=count(provider,"screenType");
+    id c=object(layout,"layoutConfiguration");
+    if (!c) return layout;
+    DuoSize p=size(c,"portraitListSizeForIconSpacingCalculation");
+    if (!matchesFullSize(p,type)) return layout; // local folders/widgets keep their own sizes
+    const char *name=locationName(loc);
+    BOOL root=!strcmp(name,"SBIconLocationRoot"), dock=!strcmp(name,"SBIconLocationDock");
+    BOOL today=!strcmp(name,"SBIconLocationTodayView"), library=!strcmp(name,"SBIconLocationAppLibrary");
+    if (!(root || dock || today || library)) return layout;
+    DuoSize target=type==32 ? (DuoSize){616,816} : (DuoSize){416,1972.0/3.0};
+    id copy=object(c,"copy");
+    if (!copy || copy==c) { [copy release]; return layout; }
+    SEL setSize=sel_registerName("setPortraitListSizeForIconSpacingCalculation:");
+    SEL setInsets=sel_registerName("setPortraitLayoutInsets:");
+    if (!checked(copy,"setPortraitListSizeForIconSpacingCalculation:","v32@0:8{CGSize=dd}16")
+        || !checked(copy,"setPortraitLayoutInsets:","v48@0:8{UIEdgeInsets=dddd}16")) {
+        [copy release]; record("native layout setter ABI unavailable type=%ld",type); return layout;
+    }
+    Insets i=inset(copy,"portraitLayoutInsets");
+    if (i.t<0 || i.l<0 || i.b<0 || i.r<0) { [copy release]; return layout; }
+    // Preserve vertical safe-area/Dock allocation proportionally. Keep icon count unchanged.
+    i.t=__builtin_round(i.t*target.height/p.height*3)/3;
+    i.b=__builtin_round(i.b*target.height/p.height*3)/3;
+    i.l=__builtin_round(i.l*target.width/p.width*3)/3;
+    i.r=__builtin_round(i.r*target.width/p.width*3)/3;
+    // Inner stock uses narrow, phone-like columns. Initial native spacing test: 40 pt.
+    if (type==32) i.l=i.r=40;
+    if (!(i.l+i.r<target.width && i.t+i.b<target.height)) { [copy release]; return layout; }
+    SEND(void,DuoSize)(copy,setSize,target);
+    SEND(void,Insets)(copy,setInsets,i);
+    Class cls=object_getClass(layout);
+    Method init=class_getInstanceMethod(cls,sel_registerName("initWithLayoutConfiguration:"));
+    if (!init || strcmp(method_getTypeEncoding(init),"@24@0:8@16")) { [copy release]; return layout; }
+    id made=SEND(id,id)([cls alloc],sel_registerName("initWithLayoutConfiguration:"),copy);
+    [copy release];
+    if (!made) return layout;
+    record("native portrait layout corrected type=%ld location=%s size=%.3fx%.3f",type,name,target.width,target.height);
+    return [made autorelease];
+}
+
 static void screens(void) {
     id cls=(id)NSClassFromString(@"UIScreen");
     id main=object(cls,"mainScreen"), all=object(cls,"screens");
@@ -98,7 +176,7 @@ static id initHere(id self,SEL cmd,unsigned long type,unsigned long options) {
 }
 static id layoutHere(id self,SEL cmd,id loc) {
     id layout=layoutOriginal(self,cmd,loc);
-    @try { screens(); configRecord(self,layout,loc); } @catch(NSException *e) { record("layout probe exception"); }
+    @try { screens(); layout=correctedLayout(self,layout,loc); configRecord(self,layout,loc); } @catch(NSException *e) { record("layout probe or native correction exception"); }
     return layout;
 }
 __attribute__((constructor)) static void installDuoProbe(void) {
@@ -106,7 +184,9 @@ __attribute__((constructor)) static void installDuoProbe(void) {
     if (!mode || (strcmp(mode,"native") && strcmp(mode,"stock"))) return;
     path=!strcmp(mode,"native") ? "/private/var/mobile/Library/idroid-duo-layout-native.txt" : "/private/var/mobile/Library/idroid-duo-layout-stock.txt";
     @autoreleasepool {
-        record("Duo layout probe v1 mode=%s; missing numeric fields=-1",mode);
+        nativeFix=!strcmp(mode,"native");
+        record("Duo layout probe v2 mode=%s; missing numeric fields=-1; native correction experimental",mode);
+        if (nativeFix) installNativeScreenFix();
         Class provider=NSClassFromString(@"SBHDefaultIconListLayoutProvider");
         Method init=class_getInstanceMethod(provider,sel_registerName("initWithScreenType:layoutOptions:"));
         Method make=class_getInstanceMethod(provider,sel_registerName("makeLayoutForIconLocation:"));
