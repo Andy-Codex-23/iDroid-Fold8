@@ -1,0 +1,129 @@
+name: Fold8 guest arm64e Linux cross-build
+on:
+  push:
+    branches: [fold8-layout-fix-linux]
+    paths: ['.github/workflows/fold8-layout-fix-linux.yml']
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: f11535336c2a392498384fc21e19df1700903bfa
+          persist-credentials: false
+      - name: Install upstream LLVM 24 development toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/llvm-signing.asc
+          gpg --show-keys --with-colons /tmp/llvm-signing.asc | grep -q 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          sudo install -m 0644 /tmp/llvm-signing.asc /etc/apt/trusted.gpg.d/fold8-llvm.asc
+          echo 'deb [signed-by=/etc/apt/trusted.gpg.d/fold8-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble main' | sudo tee /etc/apt/sources.list.d/fold8-llvm.list
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends clang-24 lld-24 llvm-24
+          clang-24 --version
+          /usr/lib/llvm-24/bin/ld64.lld --version
+      - name: Fetch pinned community SDK for compilation only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fold8-sdk"
+          curl --fail --location --retry 3 https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz -o "$RUNNER_TEMP/fold8-sdk.tar.xz"
+          test "$(stat -c%s "$RUNNER_TEMP/fold8-sdk.tar.xz")" = 17446920
+          sha256sum "$RUNNER_TEMP/fold8-sdk.tar.xz"
+          tar -xJf "$RUNNER_TEMP/fold8-sdk.tar.xz" -C "$RUNNER_TEMP/fold8-sdk"
+          find "$RUNNER_TEMP/fold8-sdk" -name SDKSettings.plist -print
+      - name: Cross-compile, link and validate arm64e Mach-O
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$(find "$RUNNER_TEMP/fold8-sdk" -type d -name 'iPhoneOS16.5.sdk' -print -quit)"
+          test -n "$sdk" && test -d "$sdk/System/Library/Frameworks/Foundation.framework"
+          mkdir -p output
+          clang-24 --target=arm64e-apple-ios16.0 -isysroot "$sdk" \
+            --ld-path=/usr/lib/llvm-24/bin/ld64.lld -Os -Wall -fblocks -fobjc-exceptions \
+            -dynamiclib -nostdlib -Wl,-install_name,/usr/libexec/idroid-status-bar.dylib \
+            -Wl,-adhoc_codesign -Wl,-fixup_chains \
+            guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m guest/panel/DuoLayoutProbe.m \
+            -framework Foundation -framework CoreFoundation -lobjc -lSystem -o output/idroid-status-bar.dylib
+          file output/idroid-status-bar.dylib
+          llvm-objdump-24 --macho --private-headers output/idroid-status-bar.dylib
+          python3 - output/idroid-status-bar.dylib <<'PY'
+          #!/usr/bin/env python3
+          """Validate native iOS arm64e dylib shape and its embedded ad-hoc CodeDirectory."""
+          import sys, struct as s, hashlib, pathlib
+          b=pathlib.Path(sys.argv[1]).read_bytes()
+          def u32(off): return s.unpack_from('>I',b,off)[0]
+          def zstr(off,limit): return b[off:limit].split(b'\0',1)[0]
+          h=s.unpack_from('<8I',b)
+          assert h[0:4]==(0xfeedfacf,0x100000c,0x80000002,6), f'Unexpected Mach-O header: {h}'
+          off=32; deps=set(); codesig=None; fixup=None; build=None; name=None
+          for _ in range(h[4]):
+              c,n=s.unpack_from('<II',b,off)
+              assert n>=8 and off+n<=32+h[5]
+              if c==0xd: name=zstr(off+s.unpack_from('<I',b,off+8)[0],off+n)
+              if c in (0xc,0x80000018,0x8000001f,0x80000023): deps.add(zstr(off+s.unpack_from('<I',b,off+8)[0],off+n))
+              if c==0x1d: codesig=s.unpack_from('<II',b,off+8)
+              if c==0x80000034: fixup=s.unpack_from('<II',b,off+8)
+              if c==0x32: build=s.unpack_from('<III',b,off+8)
+              off+=n
+          assert name==b'/usr/libexec/idroid-status-bar.dylib'
+          assert build and build[:2]==(2,0x100000),build
+          assert codesig and fixup
+          assert deps.issubset({b'/System/Library/Frameworks/Foundation.framework/Foundation',b'/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',b'/usr/lib/libSystem.B.dylib',b'/usr/lib/libobjc.A.dylib'}),deps
+          assert b'/System/Library/Frameworks/Foundation.framework/Foundation' in deps
+          fo,fs=fixup
+          assert fo+fs<=len(b) and fs>28
+          ver,starts,imports,symbols,nimports,ifmt,sfmt=s.unpack_from('<7I',b,fo)
+          assert ver==0 and nimports>0
+          start=fo+starts
+          nseg=s.unpack_from('<I',b,start)[0]; formats=set()
+          for i in range(nseg):
+              off=s.unpack_from('<I',b,start+4+4*i)[0]
+              if off:
+                  size,page,fmt=s.unpack_from('<IHH',b,start+off)
+                  assert fmt in (1,7,9,10,12,13,14),f'Not authenticated ARM64e pointer format: {fmt}'
+                  formats.add(fmt)
+          assert formats & {1,9,12},formats
+          cs,cslen=codesig
+          assert cs+cslen==len(b)
+          assert u32(cs)==0xfade0cc0 and u32(cs+4)<=cslen
+          ndirs=u32(cs+8); verified=0
+          for i in range(ndirs):
+              typ,rel=s.unpack_from('>II',b,cs+12+8*i)
+              if not (typ==0 or 0x1000<=typ<=0x1005): continue
+              d=cs+rel
+              if u32(d)!=0xfade0c02: continue
+              length,version,flags,hashoff,identoff,special,slots,limit=s.unpack_from('>8I',b,d+4)
+              hs,ht,platform,ps=s.unpack_from('>4B',b,d+36)
+              if ht not in (2,3,4): continue
+              assert flags&2 and limit==cs, (flags,limit,cs)
+              assert 0<ps<20
+              pagesize=1<<ps
+              assert slots==(limit+pagesize-1)//pagesize
+              assert hashoff+slots*hs<=length
+              algo=hashlib.sha384 if ht==4 else hashlib.sha256
+              for p in range(slots):
+                  expected=b[d+hashoff+p*hs:d+hashoff+(p+1)*hs]
+                  actual=algo(b[p*pagesize:min((p+1)*pagesize,limit)]).digest()[:hs]
+                  assert actual==expected, f'CodeDirectory page {p} invalid'
+              verified+=1
+          assert verified>0
+          print('Validated arm64e, iOS 16 min, install name, dependencies, authenticated chained fixups',formats,'and',verified,'SHA-256/384 CodeDirectory(s)')
+          PY
+          # Check the new code really is present, not a stock or prior diagnostic helper.
+          strings output/idroid-status-bar.dylib | grep -F 'native portrait layout corrected'
+          strings output/idroid-status-bar.dylib | grep -F 'native screen bounds correction installed'
+          sha256sum output/idroid-status-bar.dylib > output/guest.sha256
+          git rev-parse HEAD > output/revision.txt
+          test "$(cat output/revision.txt)" = "f11535336c2a392498384fc21e19df1700903bfa"
+          clang-24 --version > output/toolchain.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fold8-layout-fix-guest-linux
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
