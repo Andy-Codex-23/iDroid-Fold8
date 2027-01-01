@@ -1,0 +1,39 @@
+name: Fold8 layout fix guest fallback
+on:
+  push:
+    branches: [fold8-layout-fix-guest-retry]
+    paths: ['.github/workflows/fold8-layout-fix-guest-retry.yml']
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: f11535336c2a392498384fc21e19df1700903bfa
+          persist-credentials: false
+      - name: Build and sign identical guest source
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir -p output
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall \
+            -dynamiclib -install_name /usr/libexec/idroid-status-bar.dylib -framework Foundation \
+            guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m guest/panel/DuoLayoutProbe.m \
+            -o output/idroid-status-bar.dylib
+          codesign -f -s - output/idroid-status-bar.dylib
+          codesign --verify --verbose output/idroid-status-bar.dylib
+          file output/idroid-status-bar.dylib
+          shasum -a 256 output/idroid-status-bar.dylib > output/guest.sha256
+          git rev-parse HEAD > output/revision.txt
+          test "$(cat output/revision.txt)" = "f11535336c2a392498384fc21e19df1700903bfa"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fold8-layout-fix-guest-fallback
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
