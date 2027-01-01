@@ -43,11 +43,13 @@ jobs:
           sdk="$(find "$RUNNER_TEMP/fold8-sdk" -type d -name 'iPhoneOS16.5.sdk' -print -quit)"
           test -n "$sdk" && test -d "$sdk/System/Library/Frameworks/Foundation.framework"
           mkdir -p output
-          clang-24 --target=arm64e-apple-ios16.0 -isysroot "$sdk" \
-            --ld-path=/usr/lib/llvm-24/bin/ld64.lld -Os -Wall -fblocks -fobjc-exceptions \
-            -dynamiclib -nostdlib -Wl,-install_name,/usr/libexec/idroid-status-bar.dylib \
-            -Wl,-adhoc_codesign -Wl,-fixup_chains \
-            guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m guest/panel/DuoLayoutProbe.m \
+          mkdir -p work-obj
+          for source in guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m guest/panel/DuoLayoutProbe.m; do
+            clang-24 --target=arm64e-apple-ios16.0 -isysroot "$sdk" -Os -Wall -fblocks -fobjc-exceptions -c "$source" -o "work-obj/$(basename "${source%.m}").o"
+          done
+          /usr/lib/llvm-24/bin/ld64.lld -arch arm64e -platform_version ios 16.0 16.5 \
+            -dylib -syslibroot "$sdk" -install_name /usr/libexec/idroid-status-bar.dylib \
+            -adhoc_codesign -fixup_chains work-obj/*.o \
             -framework Foundation -framework CoreFoundation -lobjc -lSystem -o output/idroid-status-bar.dylib
           file output/idroid-status-bar.dylib
           llvm-objdump-24 --macho --private-headers output/idroid-status-bar.dylib
